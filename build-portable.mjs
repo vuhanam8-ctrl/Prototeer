@@ -1,5 +1,6 @@
 import {mkdir,readFile,writeFile} from 'node:fs/promises';import {pathToFileURL} from 'node:url';import {resolve} from 'node:path';
 import {buildUnityInstaller} from './unity-package.mjs';
+export const productionConvexUrl='https://beaming-roadrunner-979.convex.cloud';
 export async function buildPortable(options={}){
  const [installer,html,css,convexClient,operations,analytics,collaboration,boardPreview,projectHome,engine,unityExport,store,app,adminHtml,adminCss,adminApp]=await Promise.all([
   buildUnityInstaller(),
@@ -19,4 +20,4 @@ export async function buildPortable(options={}){
  await mkdir(new URL('docs/dev/',import.meta.url),{recursive:true});await writeFile(new URL('docs/dev/index.html',import.meta.url),document);await writeFile(new URL('docs/dev/analytics-admin.html',import.meta.url),adminDocument);await writeFile(new URL('docs/dev/.nojekyll',import.meta.url),'');await writeFile(new URL('docs/dev/Prototeer.Unity.zip',import.meta.url),installer);
  console.log('Built docs/dev/index.html, the private analytics desk, and Prototeer.Unity.zip.');return {document,adminDocument,js,css,installer};
 }
-if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url)await buildPortable({convexUrl:process.env.PROTOTEER_CONVEX_URL});
+if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url)await buildPortable({convexUrl:process.env.PROTOTEER_CONVEX_URL??productionConvexUrl});

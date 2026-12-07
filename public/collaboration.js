@@ -111,7 +111,8 @@
   function create(options = {}) {
     const hooks = options.hooks || {};
     const storage = options.storage || global.localStorage;
-    const metaUrl = global.document?.querySelector?.('meta[name="prototeer-convex-url"]')?.content?.trim();
+    const metaUrl = global.location?.protocol === 'file:' ? '' :
+      global.document?.querySelector?.('meta[name="prototeer-convex-url"]')?.content?.trim();
     let deploymentUrl = options.url || metaUrl || safeJson(storage, CONFIG_KEY, '') || '';
     const apiRoot = global.convex?.anyApi;
     let client = deploymentUrl && global.convex?.ConvexClient ? new global.convex.ConvexClient(deploymentUrl) : null;
