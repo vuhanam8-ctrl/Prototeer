@@ -95,6 +95,9 @@
         if (typeof source.applyProjectOperation === 'function') return source.applyProjectOperation(world, operation);
         throw new Error('project_operations_unavailable');
       },
+      applyMany(world, operations) {
+        return source.applyOperations(world, operations);
+      },
     };
   }
 
@@ -116,7 +119,7 @@
     let deploymentUrl = options.url || metaUrl || safeJson(storage, CONFIG_KEY, '') || '';
     const apiRoot = global.convex?.anyApi;
     let client = deploymentUrl && global.convex?.ConvexClient ? new global.convex.ConvexClient(deploymentUrl) : null;
-    const guest = identity(storage);
+    const guest = { ...identity(storage), sessionId: randomKey(18) };
     const ops = operationApi();
     const seen = new Set();
     const artworkByData = new Map();
@@ -145,6 +148,12 @@
     let frameInFlight = false;
     let lastFrameAt = 0;
     let closed = false;
+    let watchedToolId = null;
+    let nodeLockStop = null;
+    let remoteLockTimer = 0;
+    let renewalTimer = 0;
+    let remoteNodeLocks = new Map();
+    const nodeLeases = new Map();
 
     const emitStatus = (state, detail = '') => hooks.onStatus?.({ state, detail, active: Boolean(active), role });
     const remember = value => {
@@ -170,7 +179,132 @@
       clearInterval(presenceTimer);
       presenceTimer = 0;
       tailGeneration++;
+      stopWatchingNodeLocks();
     };
+
+    function nodeKey(toolId, nodeId) {
+      return toolId + ':' + nodeId;
+    }
+
+    function stopWatchingNodeLocks() {
+      nodeLockStop?.();
+      nodeLockStop = null;
+      clearTimeout(remoteLockTimer);
+      remoteLockTimer = 0;
+      remoteNodeLocks = new Map();
+    }
+
+    function refreshNodeLocks() {
+      clearTimeout(remoteLockTimer);
+      const now = Date.now();
+      let earliest = Infinity;
+      for (const [id, lock] of remoteNodeLocks) {
+        if (lock.expiresAt <= now) remoteNodeLocks.delete(id);
+        else earliest = Math.min(earliest, lock.expiresAt);
+      }
+      if (Number.isFinite(earliest)) remoteLockTimer = setTimeout(refreshNodeLocks, earliest - now);
+      hooks.onNodeLocks?.();
+    }
+
+    function watchNodeLocks(toolId) {
+      if (watchedToolId === toolId && nodeLockStop) return;
+      watchedToolId = toolId;
+      stopWatchingNodeLocks();
+      if (!active || !client || !toolId) return;
+      const board = active;
+      nodeLockStop = client.onUpdate(apiRoot.nodeLocks.list, { ...credentials(), toolId }, locks => {
+        if (board !== active || watchedToolId !== toolId) return;
+        remoteNodeLocks = new Map((locks ?? []).filter(lock => lock.clientId !== guest.sessionId)
+          .map(lock => [lock.nodeId, lock]));
+        refreshNodeLocks();
+      }, () => {});
+    }
+
+    function ownsNodeLock(toolId, nodeId) {
+      return (nodeLeases.get(nodeKey(toolId, nodeId))?.expiresAt ?? 0) > Date.now();
+    }
+
+    function nodeLock(toolId, nodeId) {
+      if (watchedToolId !== toolId) return null;
+      const lock = remoteNodeLocks.get(nodeId);
+      return lock?.expiresAt > Date.now() ? lock : null;
+    }
+
+    function forgetNodeLease(lease) {
+      if (nodeLeases.get(lease.key) !== lease) return false;
+      nodeLeases.delete(lease.key);
+      if (!nodeLeases.size) {
+        clearInterval(renewalTimer);
+        renewalTimer = 0;
+      }
+      return true;
+    }
+
+    function loseNodeLease(lease) {
+      if (!forgetNodeLease(lease)) return;
+      hooks.onNodeLockLost?.({ toolId: lease.args.toolId, nodeId: lease.args.nodeId });
+      hooks.onNodeLocks?.();
+    }
+
+    async function renewNodeLeases() {
+      for (const lease of nodeLeases.values()) {
+        if (lease.renewing) continue;
+        lease.renewing = true;
+        try {
+          const result = await lease.client.mutation(apiRoot.nodeLocks.renew, lease.args);
+          if (result.status === 'acquired') lease.expiresAt = result.expiresAt;
+          else loseNodeLease(lease);
+        } catch {
+          if (lease.expiresAt <= Date.now()) loseNodeLease(lease);
+        } finally {
+          lease.renewing = false;
+        }
+      }
+    }
+
+    async function acquireNodeLock(toolId, nodeId) {
+      if (!active) return { acquired: true };
+      if (role === 'viewer') return { acquired: false };
+      const board = active;
+      const key = nodeKey(toolId, nodeId);
+      const held = nodeLeases.get(key);
+      if (held?.releasing) await held.releasing;
+      else if (held && held.expiresAt > Date.now()) return { acquired: true };
+      if (board !== active) return { acquired: false };
+      const connection = requireClient();
+      if (pendingWorld || flushing) await flush();
+      if (board !== active || pendingWorld) return { acquired: false };
+      const args = { ...credentials(), toolId, nodeId, clientId: guest.sessionId, leaseId: randomKey() };
+      const result = await connection.mutation(apiRoot.nodeLocks.acquire, { ...args, displayName: guest.name });
+      if (result.status !== 'acquired') return { acquired: false, displayName: result.displayName };
+      if (board !== active) {
+        void connection.mutation(apiRoot.nodeLocks.release, args).catch(() => {});
+        return { acquired: false };
+      }
+      nodeLeases.set(key, { key, client: connection, args, expiresAt: result.expiresAt });
+      if (!renewalTimer) renewalTimer = setInterval(() => void renewNodeLeases(), 10000);
+      hooks.onNodeLocks?.();
+      return { acquired: true };
+    }
+
+    async function releaseNodeLock(toolId, nodeId, options = {}) {
+      const lease = nodeLeases.get(nodeKey(toolId, nodeId));
+      if (!lease) return;
+      if (!lease.releasing) lease.releasing = (async () => {
+        if (options.flush) await flush();
+        if (forgetNodeLease(lease)) {
+          await lease.client.mutation(apiRoot.nodeLocks.release, lease.args).catch(() => {});
+          hooks.onNodeLocks?.();
+        }
+      })();
+      return lease.releasing;
+    }
+
+    function releaseNodeLocks() {
+      for (const lease of nodeLeases.values()) {
+        void releaseNodeLock(lease.args.toolId, lease.args.nodeId);
+      }
+    }
 
     async function blobDataUrl(blob) {
       return new Promise((resolve, reject) => {
@@ -245,16 +379,29 @@
       return value;
     }
 
+    function updateVersions(resourceKey, version, affected) {
+      versions[resourceKey] = Math.max(versions[resourceKey] ?? 0, version ?? 0);
+      for (const [key, value] of Object.entries(affected || {})) {
+        versions[key] = Math.max(versions[key] ?? 0, value);
+      }
+    }
+
     async function applyIncoming(operation, notify = true, board = active) {
-      if (!shadow || seen.has(operation.opId)) return;
+      if (!shadow || operation.sequence <= revision || seen.has(operation.opId)) return;
       const materialized = await materializeOperation(operation);
-      if (active !== board || !shadow || seen.has(operation.opId)) return;
+      if (active !== board || !shadow || operation.sequence <= revision || seen.has(operation.opId)) return;
       seen.add(operation.opId);
       if (seen.size > 4000) seen.delete(seen.values().next().value);
-      shadow = ops.apply(shadow, materialized) || shadow;
-      versions[operation.resourceKey] = operation.resultingVersion ?? versions[operation.resourceKey] ?? 0;
-      revision = Math.max(revision, operation.sequence || 0);
       const remote = operation.sessionId !== guest.sessionId || operation.opId.startsWith('workspace-rename:');
+      const waiting = remote && pendingWorld ? ops.diff(shadow, pendingWorld, versions) : null;
+      shadow = ops.apply(shadow, materialized) || shadow;
+      updateVersions(operation.resourceKey, operation.resultingVersion, operation.affectedVersions);
+      if (waiting) {
+        const remaining = waiting.filter(change => change.resourceKey !== operation.resourceKey || change.kind === 'paintZoneCells');
+        if (remaining.length !== waiting.length) hooks.onConflict?.({ resourceKey: operation.resourceKey });
+        pendingWorld = remaining.length ? ops.applyMany(shadow, remaining) : null;
+      }
+      revision = Math.max(revision, operation.sequence || 0);
       if (notify && remote) hooks.onRemoteOperation?.(clone(materialized), clone(shadow));
       return remote ? materialized : null;
     }
@@ -369,6 +516,7 @@
       subscribeTail();
       subscribePresence();
       subscribeSimulation();
+      if (watchedToolId) watchNodeLocks(watchedToolId);
     }
 
     async function bootstrap(projectId, token, config = {}) {
@@ -378,6 +526,7 @@
       emitStatus('syncing');
       const data = await client.query(apiRoot.projects.open, { publicId: projectId, token });
       if (generation !== boardGeneration) throw new Error('board_changed');
+      if (active && (active.projectId !== projectId || active.token !== token)) releaseNodeLocks();
       active = { projectId, token, managed };
       seen.clear();
       artworkByData.clear();
@@ -453,9 +602,11 @@
     async function flush() {
       clearTimeout(flushTimer);
       flushTimer = 0;
-      if (!active || !pendingWorld || role === 'viewer') return;
       if (flushing) return flushing;
+      if (!active || !pendingWorld || role === 'viewer') return;
       let targetInFlight = null;
+      let changesInFlight = [];
+      const board = active;
       flushing = (async () => {
         if (simulationStatus === 'running') await pauseSimulation();
         while (pendingWorld) {
@@ -465,9 +616,14 @@
           const changes = ops.diff(shadow, target, versions);
           if (!changes.length) continue;
           emitStatus('syncing');
-          for (const change of changes) {
+          changesInFlight = changes;
+          while (changesInFlight.length) {
+            const change = changesInFlight[0];
             const operation = { ...change, opId: change.opId || randomKey(18), sessionId: guest.sessionId };
             const wireOperation = await outgoingOperation(operation);
+            if (active !== board) return;
+            const node = wireOperation.payload;
+            const lease = node?.toolId && node?.nodeId ? nodeLeases.get(nodeKey(node.toolId, node.nodeId)) : null;
             const result = await client.mutation(apiRoot.collaboration.submitOperation, {
               ...credentials(),
               sessionId: guest.sessionId,
@@ -475,28 +631,51 @@
               kind: wireOperation.kind,
               resourceKey: wireOperation.resourceKey,
               expectedVersion: operation.expectedVersion ?? versions[operation.resourceKey] ?? 0,
+              ...(wireOperation.expectedGraphVersion === undefined ? {} : { expectedGraphVersion: wireOperation.expectedGraphVersion }),
+              ...(lease ? { nodeLease: { clientId: guest.sessionId, leaseId: lease.args.leaseId } } : {}),
               payload: wireOperation.payload,
             });
+            if (active !== board) return;
             if (result.status === 'conflict') {
               emitStatus('conflict', 'edit_conflict');
               hooks.onConflict?.({ resourceKey: operation.resourceKey });
               await bootstrap(active.projectId, active.token, { preserveUi: true });
               return;
             }
-            seen.add(operation.opId);
-            operation.sequence = result.revision;
-            operation.resultingVersion = result.version;
-            shadow = ops.apply(shadow, operation) || shadow;
-            versions[operation.resourceKey] = result.version;
-            revision = Math.max(revision, result.revision);
+            while (result.revision > revision + 1) {
+              const after = revision;
+              await processTail(await client.query(apiRoot.collaboration.tail, { ...credentials(), after }));
+              if (active !== board || revision === after) return;
+            }
+            if (result.revision > revision) {
+              seen.add(operation.opId);
+              shadow = ops.apply(shadow, operation) || shadow;
+              revision = result.revision;
+            }
+            updateVersions(operation.resourceKey, result.version, result.affectedVersions);
+            changesInFlight.shift();
           }
           targetInFlight = null;
         }
         emitStatus('synced');
-      })().catch(error => {
-        if (!pendingWorld && targetInFlight) pendingWorld = targetInFlight;
-        emitStatus('offline', errorCode(error));
-        hooks.onError?.(errorCode(error));
+      })().catch(async error => {
+        const code = errorCode(error);
+        if (active !== board) return;
+        if (['node_locked', 'node_lock_lost', 'behavior_graph_changed', 'board_has_node_locks'].includes(code)) {
+          emitStatus('conflict', code);
+          hooks.onConflict?.({ code });
+          try { await bootstrap(board.projectId, board.token, { preserveUi: true }); }
+          catch { emitStatus('offline', code); }
+          return;
+        }
+        if (targetInFlight) {
+          const newer = pendingWorld ? ops.diff(targetInFlight, pendingWorld, versions) : [];
+          const remaining = [...changesInFlight, ...newer].filter(change =>
+            change.kind === 'paintZoneCells' || change.expectedVersion === (versions[change.resourceKey] ?? 0));
+          pendingWorld = remaining.length ? ops.applyMany(shadow, remaining) : null;
+        }
+        emitStatus('offline', code);
+        hooks.onError?.(code);
       }).finally(() => {
         flushing = null;
         if (pendingWorld) flushTimer = setTimeout(() => void flush(), 2000);
@@ -744,7 +923,9 @@
 
     function leave({ preserveLocation = false } = {}) {
       boardGeneration++;
+      releaseNodeLocks();
       clearSubscriptions();
+      watchedToolId = null;
       clearTimeout(flushTimer);
       flushTimer = 0;
       active = null;
@@ -770,6 +951,7 @@
     const editableWorld = () => shadow ? clone(shadow) : null;
     const close = () => {
       closed = true;
+      releaseNodeLocks();
       clearSubscriptions();
       client?.close?.();
     };
@@ -852,6 +1034,11 @@
       createOnline,
       bootstrap,
       workspaces,
+      watchNodeLocks,
+      acquireNodeLock,
+      ownsNodeLock,
+      nodeLock,
+      releaseNodeLock,
       updateBoardPreview,
       projectChanged,
       flush,

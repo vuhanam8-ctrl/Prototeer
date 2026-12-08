@@ -5,12 +5,16 @@ import type { Value } from "convex/values";
 import { requireAccess, requireEditor, safeOpId, safeSessionId } from "./lib/access";
 import type { Doc } from "./_generated/dataModel";
 import type { MutationCtx } from "./_generated/server";
+import { requireNodeWritable, requireUnlockedTool, validNodeId } from "./nodeLocks";
 
 const OPERATION_PAGE_SIZE = 10;
 const MAX_PROJECT_PRESENCE = 100;
 const MAX_RESOURCE_VERSIONS = 4_000;
 
-const operationKinds = new Set(["setRecord", "deleteRecord", "paintZoneCells", "setRoot", "renameProject"]);
+const nodeOperationKinds = new Set(["setBehaviorNode", "deleteBehaviorNode", "setBehaviorChildren"]);
+const operationKinds = new Set([
+  "setRecord", "deleteRecord", "paintZoneCells", "setRoot", "renameProject", ...nodeOperationKinds,
+]);
 const recordCollections = new Set(["tools", "stats", "tagDefs", "zones", "directors", "entities", "factions"]);
 const rootFields = new Set([
   "name",
@@ -33,7 +37,7 @@ function object(value: unknown): value is Record<string, unknown> {
 }
 
 function validateOperation(kind: string, resourceKey: string, payload: unknown) {
-  if (!operationKinds.has(kind) || !/^[A-Za-z][A-Za-z0-9:_-]{1,179}$/.test(resourceKey)) {
+  if (!operationKinds.has(kind) || !/^[A-Za-z][A-Za-z0-9:_-]{1,219}$/.test(resourceKey)) {
     throw new ConvexError({ code: "invalid_operation" });
   }
   const encoded = new TextEncoder().encode(JSON.stringify(payload));
@@ -48,6 +52,33 @@ function validateOperation(kind: string, resourceKey: string, payload: unknown) 
     }
     if (kind === "setRecord" && !object(payload.value)) {
       throw new ConvexError({ code: "invalid_record_value" });
+    }
+    if (payload.preserveBehavior === true &&
+      (kind !== "setRecord" || payload.collection !== "tools" || !object(payload.value) ||
+        "brain" in payload.value || "edges" in payload.value)) {
+      throw new ConvexError({ code: "invalid_tool_metadata_operation" });
+    }
+  } else if (nodeOperationKinds.has(kind)) {
+    const { toolId, nodeId } = payload;
+    const keyPrefix = kind === "setBehaviorChildren" ? "brainChildren" : "brain";
+    if (!validNodeId(toolId) || !validNodeId(nodeId) || resourceKey !== `${keyPrefix}:${toolId}:${nodeId}`) {
+      throw new ConvexError({ code: "invalid_behavior_node" });
+    }
+    if (kind === "setBehaviorChildren") {
+      const { children } = payload;
+      if (!Array.isArray(children) || children.length > 60 ||
+        !children.every((id) => validNodeId(id) && id !== nodeId && id !== "root") ||
+        new Set(children).size !== children.length) {
+        throw new ConvexError({ code: "invalid_behavior_children" });
+      }
+    } else if (kind === "setBehaviorNode") {
+      const { value } = payload;
+      if (!object(value) || value.id !== nodeId || !["sequence", "selector", "utility", "condition", "action"].includes(String(value.type)) ||
+        (nodeId === "root" && (value.type === "condition" || value.type === "action"))) {
+        throw new ConvexError({ code: "invalid_behavior_node" });
+      }
+    } else if (nodeId === "root") {
+      throw new ConvexError({ code: "invalid_behavior_node" });
     }
   } else if (kind === "paintZoneCells") {
     const zoneId = String(payload.zoneId ?? "");
@@ -83,12 +114,17 @@ export const submitOperation = mutation({
     kind: v.string(),
     resourceKey: v.string(),
     expectedVersion: v.number(),
+    expectedGraphVersion: v.optional(v.number()),
+    nodeLease: v.optional(v.object({ clientId: v.string(), leaseId: v.string() })),
     payload: v.any(),
   },
   handler: async (ctx, args) => {
     safeSessionId(args.sessionId);
     safeOpId(args.opId);
     if (!integer(args.expectedVersion, 0, 1_000_000_000)) {
+      throw new ConvexError({ code: "invalid_resource_version" });
+    }
+    if (args.expectedGraphVersion !== undefined && !integer(args.expectedGraphVersion, 0, 1_000_000_000)) {
       throw new ConvexError({ code: "invalid_resource_version" });
     }
     validateOperation(args.kind, args.resourceKey, args.payload);
@@ -104,8 +140,16 @@ type BoardOperation = {
   kind: string;
   resourceKey: string;
   expectedVersion?: number;
+  expectedGraphVersion?: number;
+  nodeLease?: { clientId: string; leaseId: string };
   payload: Value;
 };
+
+function resourceVersion(ctx: MutationCtx, projectId: Doc<"projects">["_id"], resourceKey: string) {
+  return ctx.db.query("resourceVersions")
+    .withIndex("by_project_resource", (q) => q.eq("projectId", projectId).eq("resourceKey", resourceKey))
+    .unique();
+}
 
 export async function recordOperation(ctx: MutationCtx, project: Doc<"projects">, args: BoardOperation) {
   if (project.simulationStatus !== "paused") throw new ConvexError({ code: "pause_before_editing" });
@@ -118,17 +162,32 @@ export async function recordOperation(ctx: MutationCtx, project: Doc<"projects">
       status: "duplicate" as const,
       revision: duplicate.sequence,
       version: duplicate.resultingVersion,
+      affectedVersions: duplicate.affectedVersions,
     };
   }
   if (project.currentRevision - project.snapshotRevision >= 1000) {
     throw new ConvexError({ code: "checkpoint_required" });
   }
-  const current = await ctx.db
-    .query("resourceVersions")
-    .withIndex("by_project_resource", (q) =>
-      q.eq("projectId", project._id).eq("resourceKey", args.resourceKey),
-    )
-    .unique();
+  const payload = args.payload;
+  let affectedKey: string | undefined;
+  if (nodeOperationKinds.has(args.kind) && object(payload) && validNodeId(payload.toolId) && validNodeId(payload.nodeId)) {
+    await requireNodeWritable(ctx, project._id, payload.toolId, payload.nodeId, args.nodeLease);
+    const graph = await resourceVersion(ctx, project._id, `brainGeneration:${payload.toolId}`);
+    if ((args.expectedGraphVersion ?? 0) !== (graph?.version ?? 0)) {
+      throw new ConvexError({ code: "behavior_graph_changed" });
+    }
+    affectedKey = `tools:${payload.toolId}`;
+  }
+  if ((args.kind === "setRecord" || args.kind === "deleteRecord") &&
+    object(payload) && payload.collection === "tools" && validNodeId(payload.id) &&
+    (args.kind === "deleteRecord" || payload.preserveBehavior !== true)) {
+    await requireUnlockedTool(ctx, project._id, payload.id);
+    affectedKey = `brainGeneration:${payload.id}`;
+  }
+  const [current, affected] = await Promise.all([
+    resourceVersion(ctx, project._id, args.resourceKey),
+    affectedKey ? resourceVersion(ctx, project._id, affectedKey) : null,
+  ]);
   const currentVersion = current?.version ?? 0;
   const expectedVersion = args.expectedVersion ?? currentVersion;
   const mergeable = args.kind === "paintZoneCells";
@@ -139,32 +198,28 @@ export async function recordOperation(ctx: MutationCtx, project: Doc<"projects">
       version: currentVersion,
     };
   }
-  const nextVersion = currentVersion + 1;
-  const now = Date.now();
-  if (current) {
-    await ctx.db.patch(current._id, {
-      version: nextVersion,
-      deleted: args.kind === "deleteRecord",
-      updatedAt: now,
-      updatedBy: args.sessionId,
-    });
-  } else {
+  const versionsToInsert = Number(!current) + Number(Boolean(affectedKey) && !affected);
+  if (versionsToInsert) {
     const resourceCount = await ctx.db
       .query("resourceVersions")
       .withIndex("by_project_resource", (q) => q.eq("projectId", project._id))
       .take(MAX_RESOURCE_VERSIONS);
-    if (resourceCount.length >= MAX_RESOURCE_VERSIONS) {
+    if (resourceCount.length + versionsToInsert > MAX_RESOURCE_VERSIONS) {
       throw new ConvexError({ code: "project_resource_limit_reached" });
     }
-    await ctx.db.insert("resourceVersions", {
-      projectId: project._id,
-      resourceKey: args.resourceKey,
-      version: nextVersion,
-      deleted: args.kind === "deleteRecord",
-      updatedAt: now,
-      updatedBy: args.sessionId,
-    });
   }
+  const now = Date.now();
+  async function writeVersion(resourceKey: string, previous: Doc<"resourceVersions"> | null, deleted: boolean) {
+    const version = (previous?.version ?? 0) + 1;
+    const fields = { version, deleted, updatedAt: now, updatedBy: args.sessionId };
+    if (previous) await ctx.db.patch(previous._id, fields);
+    else await ctx.db.insert("resourceVersions", { projectId: project._id, resourceKey, ...fields });
+    return version;
+  }
+  const nextVersion = await writeVersion(
+    args.resourceKey, current, args.kind === "deleteRecord" || args.kind === "deleteBehaviorNode",
+  );
+  const affectedVersions = affectedKey ? { [affectedKey]: await writeVersion(affectedKey, affected, false) } : undefined;
   const sequence = project.currentRevision + 1;
   await ctx.db.insert("projectOperations", {
     projectId: project._id,
@@ -175,6 +230,7 @@ export async function recordOperation(ctx: MutationCtx, project: Doc<"projects">
     resourceKey: args.resourceKey,
     expectedVersion,
     resultingVersion: nextVersion,
+    affectedVersions,
     payload: args.payload,
     createdAt: now,
   });
@@ -203,7 +259,7 @@ export async function recordOperation(ctx: MutationCtx, project: Doc<"projects">
       revisionId: staleSimulationFrame,
     });
   }
-  return { status: "accepted" as const, revision: sequence, version: nextVersion };
+  return { status: "accepted" as const, revision: sequence, version: nextVersion, affectedVersions };
 }
 
 export const tail = query({
@@ -243,6 +299,7 @@ export const tail = query({
         kind: operation.kind,
         resourceKey: operation.resourceKey,
         resultingVersion: operation.resultingVersion,
+        affectedVersions: operation.affectedVersions,
         payload: operation.payload,
         createdAt: operation.createdAt,
       })),

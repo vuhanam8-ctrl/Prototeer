@@ -5,7 +5,8 @@ const previewOf=globalThis.PrototeerBoardPreview
   ? data=>globalThis.PrototeerBoardPreview.fromWorld(data,zoneCells)
   : undefined;
 const GRAPH_X=1.3,GRAPH_Y=1.65,GRAPH_NODE_WIDTH=270,GRAPH_PORT_Y=55;
-let splitEnabled=true,splitInspector=false,followActive=true,graphToolsOpen=false,graphDrag=null,connecting=null;
+let splitEnabled=true,splitInspector=false,followActive=true,graphToolsOpen=false,graphDrag=null,pendingGraphDrag=null,connecting=null;
+let nodeEditor=null,nodeEditorRequest=null;
 let projectHome=null;
 const startsInLobby=Boolean(globalThis.PrototeerProjectHome);
 let world=startsInLobby?createWorld():createDemoWorld(),view='board',toolId=world.tutorial?.toolId??null,entityId=world.tutorial?.botId??null,zoneId=(world.tutorial?.primaryZone??world.tutorial?.chargingZone??null),guideStep=0,guideOpen=!startsInLobby,mode='select',running=false,baseline=null,dirty=!startsInLobby,revision=0,zoom=1.45,pan={x:0,y:0},pointer=null,lastCell=null,transform={x:0,y:0,size:1},undo=[],redo=[],imageCache=new Map(),toastTimer;
@@ -14,13 +15,13 @@ let collaboration=null,analytics=null,applyingRemote=false,sharedController=fals
 const zoneRenderCache=new WeakMap();
 const tool=()=>world.tools.find(t=>t.id===toolId),entity=()=>world.entities.find(e=>e.id===entityId),toolOf=e=>world.tools.find(t=>t.id===e.toolId),num=(id,fallback=0)=>Number.isFinite(Number($(id)?.value))?Number($(id).value):fallback;
 function requestDraw(){if(drawFrame)return;drawFrame=requestAnimationFrame(()=>{drawFrame=0;draw();});}
-function requestBrainWires(){if(wireFrame)return;wireFrame=requestAnimationFrame(()=>{wireFrame=0;renderBrainWires();});}
+function requestBrainWires(){if(wireFrame)return;wireFrame=requestAnimationFrame(()=>{wireFrame=0;renderBrainWires(true);});}
 function markChanged(kind){dirty=true;revision++;if(kind==='runtime')runtimeRevision++;else projectRevision++;$('saveState').textContent='Unsaved';}
 function changed(){if(collaboration?.active()&&!collaboration.canEdit()){const saved=collaboration.editableWorld();if(saved){applyingRemote=true;world=saved;applyingRemote=false;librariesInitialized=false;refresh();}toast('This is a view-only link.');return;}markChanged('project');if(!applyingRemote)collaboration?.projectChanged(world);}
 function runtimeChanged(){if(collaboration?.active()){revision++;runtimeRevision++;return;}markChanged('runtime');}
 function checkpoint(){undo.push(structuredClone(world));if(undo.length>12)undo.shift();redo=[];}
 function toast(text){$('toast').textContent=text;$('toast').classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').classList.remove('show'),4000);}
-function modal(title,html,eyebrow='EDITOR'){$('dialogTitle').textContent=title;$('dialogEyebrow').textContent=eyebrow;$('dialogBody').innerHTML=html;if(!$('dialog').open)$('dialog').showModal();}
+function modal(title,html,eyebrow='EDITOR',nodeForm=false){if(!nodeForm){nodeEditorRequest=null;releaseNodeEditor();}$('dialogTitle').textContent=title;$('dialogEyebrow').textContent=eyebrow;$('dialogBody').innerHTML=html;if(!$('dialog').open)$('dialog').showModal();}
 function editing(kind,id,panel){collaboration?.setPresence({editingKind:kind,editingId:id||undefined});analytics?.record('editor_opened',{panel,context:{objectKind:kind}});}
 function error(text){const el=$('formError');if(el)el.textContent=text;else toast(text);}
 function swatch(t){return `<span class="swatch">${t.image?`<img src="${esc(t.image)}" alt="" style="object-fit:${t.fit};image-rendering:${t.pixelated?'pixelated':'auto'}">`:`<span class="color-block" style="background:${t.color}"></span>`}</span>`;}
@@ -61,7 +62,14 @@ $('board').onpointerdown=e=>{if(running&&mode!=='select'&&mode!=='pan')return to
 $('board').addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(.4,Math.min(6,zoom*(e.deltaY<0?1.12:.89)));requestDraw();},{passive:false});$('zoomIn').onclick=()=>{zoom=Math.min(6,zoom*1.25);requestDraw();};$('zoomOut').onclick=()=>{zoom=Math.max(.4,zoom/1.25);requestDraw();};$('fit').onclick=()=>{zoom=1;pan={x:0,y:0};requestDraw();};$('gridToggle').onchange=requestDraw;
 function renderRuntime(){renderEvents();renderInspectorLive();requestDraw();if(treeVisible())updateBrainStatus(true);if(view==='history'&&world.tick%240===0)renderHistoryView();}
 function restoreSharedEditable(){const editable=collaboration?.editableWorld()??baseline;if(!editable)return;applyingRemote=true;world=structuredClone(editable);applyingRemote=false;baseline=null;librariesInitialized=false;eventsRenderKey='';runtimeRevision++;revision++;refresh();}
-function applyRunningState(value,controller=false){if(value&&!baseline)baseline=collaboration?.active()?(collaboration.editableWorld()??structuredClone(world)):structuredClone(world);running=value;sharedController=value&&controller;$('play').textContent=value?'Ⅱ Pause':'▶ Run';$('runLabel').textContent=value?(sharedController?'RUNNING · CONTROLLER':'RUNNING · SHARED'):'PAUSED';if(treeVisible())updateBrainStatus();}
+function applyRunningState(value,controller=false){if(value&&!baseline)baseline=collaboration?.active()?(collaboration.editableWorld()??structuredClone(world)):structuredClone(world);running=value;sharedController=value&&controller;$('play').textContent=value?'Ⅱ Pause':'▶ Run';$('runLabel').textContent=value?(sharedController?'RUNNING · CONTROLLER':'RUNNING · SHARED'):'PAUSED';if(value&&collaboration?.active()){
+  nodeEditorRequest=null;
+  endGraphDrag(null,true);
+  if(nodeEditor){
+    blockNodeSave('The shared simulation started. Close this form and reopen it after pausing.');
+    releaseNodeEditor();
+  }
+}if(treeVisible()){updateBrainStatus();refreshNodeLocks();}}
 function setRunning(value,remote=false,controller=false){if(collaboration?.active()&&!remote){if(!collaboration.canEdit())return toast('This view-only link cannot control the simulation.');if(value){if(!baseline)baseline=collaboration.editableWorld()??structuredClone(world);void collaboration.startSimulation().catch(()=>toast('The shared simulation could not start.'));}else{applyRunningState(false,false);restoreSharedEditable();void collaboration.pauseSimulation().catch(()=>toast('The shared simulation could not pause.'));}return;}applyRunningState(value,controller);if(collaboration?.active()&&!value)restoreSharedEditable();}
 $('play').onclick=()=>{analytics?.record(running?'simulation_pause':'simulation_run',{panel:'board'});setRunning(!running);};$('step').onclick=async()=>{analytics?.record('simulation_step',{panel:'board'});if(collaboration?.active()){if(!collaboration.canEdit())return toast('This view-only link cannot control the simulation.');try{if(!baseline)baseline=collaboration.editableWorld()??structuredClone(world);const result=await collaboration.startSimulation();if(!result.controller)return toast('Another collaborator controls this run.');step(world);runtimeChanged();renderRuntime();await collaboration.publishSimulation(world,true);await collaboration.pauseSimulation();}catch{toast('The shared step could not be completed.');}return;}setRunning(false);if(!baseline)baseline=structuredClone(world);step(world);runtimeChanged();renderRuntime();};setInterval(()=>{if(!running||collaboration?.active()&&!sharedController)return;for(let i=0;i<Number($('speed').value);i++)step(world);runtimeChanged();renderRuntime();if(collaboration?.active())void collaboration.publishSimulation(world);},250);$('reset').onclick=async()=>{analytics?.record('simulation_reset',{panel:'board'});if(collaboration?.active()){if(!collaboration.canEdit())return toast('This view-only link cannot reset the simulation.');try{await collaboration.resetSimulation();restoreSharedEditable();toast('Shared simulation reset.');}catch{toast('The shared simulation could not reset.');}return;}if(!baseline)return toast('Run or step the simulation first.');setRunning(false);checkpoint();world=structuredClone(baseline);baseline=null;librariesInitialized=false;runtimeChanged();refresh();toast('Restored the board to the start of this run.');};
 function doUndo(reverse=false){if(collaboration?.active())return toast('Shared undo is not available yet; your collaborators’ edits are preserved.');analytics?.record(reverse?'redo':'undo',{panel:'board'});setRunning(false);const from=reverse?redo:undo,to=reverse?undo:redo;if(!from.length)return toast(reverse?'Nothing to redo.':'Nothing to undo.');to.push(structuredClone(world));world=from.pop();baseline=null;imageCache.clear();librariesInitialized=false;eventsRenderKey='';changed();refresh();} $('undo').onclick=()=>doUndo();$('redo').onclick=()=>doUndo(true);
@@ -145,7 +153,7 @@ $('exportUnity').onclick = () => {
   };
   validate();
 };
-function adopt(data){data=normalizeWorld(data);if(!validWorld(data))throw Error(data?.version===1?'This is a legacy themed project. Download its backup from Projects; start a new sandbox to use the new editor.':'This is not a valid sandbox project.');if(collaboration?.active())applyRunningState(false,false);else setRunning(false);world=data;guideOpen=false;zoneId=world.zones[0]?.id??null;entityId=null;toolId=world.tools[0]?.id??null;baseline=null;undo=[];redo=[];zoom=1;pan={x:0,y:0};imageCache.clear();librariesInitialized=false;eventsRenderKey='';revision++;dirty=false;refresh();$('saveState').textContent=collaboration?.active()?'Synced':'Loaded';$('dialog').close();}
+function adopt(data){data=normalizeWorld(data);if(!validWorld(data))throw Error(data?.version===1?'This is a legacy themed project. Download its backup from Projects; start a new sandbox to use the new editor.':'This is not a valid sandbox project.');nodeEditorRequest=null;releaseNodeEditor();endGraphDrag(null,true);if(collaboration?.active())applyRunningState(false,false);else setRunning(false);world=data;guideOpen=false;zoneId=world.zones[0]?.id??null;entityId=null;toolId=world.tools[0]?.id??null;baseline=null;undo=[];redo=[];zoom=1;pan={x:0,y:0};imageCache.clear();librariesInitialized=false;eventsRenderKey='';revision++;dirty=false;refresh();$('saveState').textContent=collaboration?.active()?'Synced':'Loaded';$('dialog').close();}
 function applyRemoteProject(data,preserveUi=false){data=normalizeWorld(data);if(!validWorld(data))return toast('A shared update could not be applied.');if(!preserveUi)return adopt(data);const graphScroll=$('brainGraph')?{left:$('brainGraph').scrollLeft,top:$('brainGraph').scrollTop}:null;applyingRemote=true;world=data;applyingRemote=false;if(!world.tools.some(t=>t.id===toolId))toolId=world.tools[0]?.id??null;if(!world.entities.some(e=>e.id===entityId))entityId=null;if(!world.zones.some(z=>z.id===zoneId))zoneId=world.zones[0]?.id??null;imageCache.clear();librariesInitialized=false;eventsRenderKey='';revision++;projectRevision++;refresh();if(graphScroll&&$('brainGraph')){$('brainGraph').scrollLeft=graphScroll.left;$('brainGraph').scrollTop=graphScroll.top;}$('saveState').textContent='Synced';}
 function applyRemoteOperation(operation){try{const next=globalThis.PrototeerProjectOps?.applyOperation?.(world,operation);if(!next)return;applyRemoteProject(next,true);}catch{toast('A shared edit could not be applied.');}}
 function applyRemoteOperations(operations){try{const next=globalThis.PrototeerProjectOps?.applyOperations?.(world,operations);if(!next)return;applyRemoteProject(next,true);}catch{toast('Shared edits could not be applied.');}}
@@ -154,28 +162,300 @@ $('projects').onclick=async()=>{modal('Your projects','','WORKSPACE / SAVED');tr
 $('importFile').onchange=async e=>{const file=e.target.files[0];if(!file)return;try{if(file.size>MAX_BYTES)throw Error('Maximum project size is 12 MB.');const data=normalizeWorld(JSON.parse(await file.text()));if(!validWorld(data))throw Error('This file is not a valid sandbox project.');const apply=()=>{if(collaboration?.active())collaboration.leave();adopt(data);projectHome?.showStandalone();changed();analytics?.record('project_imported',{panel:'projects',flow:'project-import',result:'success'});toast('Imported. Save to store it on the backend.');};if(dirty){modal('Import this project?','<div class="dialog-actions"><button id="cancelImport">Cancel</button><button class="primary" id="confirmImport">Import project</button></div>');$('cancelImport').onclick=()=>$('dialog').close();$('confirmImport').onclick=apply;}else apply();}catch(err){analytics?.record('validation_error',{panel:'projects',flow:'project-import',result:'error',context:{errorCode:'validation'}});toast(err.message);}e.target.value='';};
 $('projectName').oninput=e=>{world.name=e.target.value.slice(0,100);changed();};$('clearEvents').onclick=()=>{world.events=[];changed();renderEvents();};
 $('help').onclick=()=>modal('Your simulation whiteboard',`<p><b>Object types:</b> Create a reusable object. Choose a basic color or upload PNG/JPEG artwork. Defaults are monochrome. Collision, movement, tags, and appearance are independent settings. Solid, liquid, and moving-object presets only set starting flags.</p><p><b>Stats:</b> Define any named number with a minimum, maximum, and starting value. There are no built-in survival bars. Values are clamped to your range.</p><p><b>Rules:</b> On interaction, contact, or each tick, read a condition and apply an effect to Self or Other. Effects can change a stat, add/remove a tag, transfer material to a surface, move surface material inside, or remove an object. Contact rules repeat each tick.</p><p><b>Build an interaction chain:</b> Create a material object type. Give it an On contact → Other → Transfer supply onto surface rule. On another object type, add an Every tick → Self → Move surface material inside rule using that material. Then add a rule comparing internal material quantity and changing any custom stat you defined. No species-specific code is needed.</p><p><b>Utility:</b> Add decisions using your stats. Score low or high values, set a weight, then choose idle, movement, or a find → move → interact branch. The highest score wins. This version uses fixed action branches; arbitrary behavior-tree node authoring is still future work.</p><p><b>Board:</b> Draw with your object types; Select to inspect an instance. Click stacked instances repeatedly to cycle them. Ctrl+Z undoes edits. Manual interaction uses the selected object and an adjacent target. Objects share cells unless both have collision.</p><p><b>Persistence:</b> Save stores definitions, instances, rules, and uploaded artwork on the backend. Export/import JSON provides portable backups. The current 64 × 44 board supports 500 instances, 100 object types, and 50 stats; projects can be up to 12 MB. Simulation runs in the open tab. Legacy v0.1 projects remain available as backups in Projects.</p>`,'QUICK GUIDE');
-for(const id of ['newTool','emptyCreate','libraryNewTool'])$(id).onclick=()=>editTool();$('newStat').onclick=()=>editStat();$('newRule').onclick=()=>chooseOwner(owner=>editRule(owner));$('closeDialog').onclick=()=>{$('dialog').close();collaboration?.setPresence({editingKind:undefined,editingId:undefined});};$('dialog').addEventListener?.('close',()=>collaboration?.setPresence({editingKind:undefined,editingId:undefined}));document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));document.querySelectorAll('.nav').forEach(b=>b.onclick=()=>switchView(b.dataset.view));
+for(const id of ['newTool','emptyCreate','libraryNewTool'])$(id).onclick=()=>editTool();$('newStat').onclick=()=>editStat();$('newRule').onclick=()=>chooseOwner(owner=>editRule(owner));$('closeDialog').onclick=()=>{$('dialog').close();collaboration?.setPresence({editingKind:undefined,editingId:undefined});};$('dialog').addEventListener?.('close',()=>{if($('dialog').open)return;nodeEditorRequest=null;releaseNodeEditor();collaboration?.setPresence({editingKind:undefined,editingId:undefined});});document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));document.querySelectorAll('.nav').forEach(b=>b.onclick=()=>switchView(b.dataset.view));
 window.addEventListener('keydown',e=>{if(['INPUT','SELECT','TEXTAREA'].includes(e.target.tagName)||$('dialog').open||projectHome&&!projectHome.inEditor())return;if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();doUndo(e.shiftKey);return;}if(e.key==='1')switchView('board');const modes={v:'select',b:'draw',e:'erase',h:'pan'};if(modes[e.key.toLowerCase()])setMode(modes[e.key.toLowerCase()]);if(e.code==='Space'){e.preventDefault();setRunning(!running);}if(e.key==='Escape'){entityId=null;setMode('select');renderInspector();requestDraw();}});window.addEventListener('beforeunload',e=>{if(dirty&&(!projectHome||projectHome.inEditor())&&(!collaboration?.active()||collaboration.hasPendingEdits())){e.preventDefault();e.returnValue='';}});new ResizeObserver(requestDraw).observe($('boardWrap'));setMode('select');refresh();
 function ownedStats(t){return world.stats.filter(s=>t?.statIds?.includes(s.id));}
 function tagDef(id){return world.tagDefs.find(tag=>tag.id===id);}
 function tagUsages(id){const uses=[];for(const t of world.tools){if(t.tags.includes(id))uses.push(t.name+' / assigned to new instances');for(const r of t.rules){if([r.selfTag,r.otherTag,r.conditionTag].includes(id))uses.push(t.name+' / rule condition: '+r.name);if(r.tag===id)uses.push(t.name+' / rule effect: '+r.name);}for(const n of t.brain)if(n.tag===id)uses.push(t.name+' / tree condition: '+n.label);}return uses;}
 function renderLibraryCounts(){$('toolCount').textContent=world.tools.filter(t=>t.kind!=='creature').length;$('statCount').textContent=world.stats.length;$('ruleCount').textContent=world.tools.reduce((n,t)=>n+t.rules.length,0);$('tagCount').textContent=world.tagDefs.length;$('creatureCount').textContent=world.tools.filter(t=>t.kind==='creature').length;$('zoneCount').textContent=world.zones.length;$('directorCount').textContent=world.directors.length;}
-function renderLibraries(){renderLibraryCounts();if(!librariesInitialized){renderBaseLibraries();renderTags();renderHistoryView();renderCreatures();renderZones();renderDirectors();librariesInitialized=true;}else if(['tools','stats','rules'].includes(view))renderBaseLibraries();else if(view==='tags')renderTags();else if(view==='history')renderHistoryView();else if(view==='creatures')renderCreatures();else if(view==='zones')renderZones();else if(view==='directors')renderDirectors();if(treeVisible())renderGraph();}
+function renderLibraries(){renderLibraryCounts();if(!librariesInitialized){renderBaseLibraries();renderTags();renderHistoryView();renderCreatures();renderZones();renderDirectors();librariesInitialized=true;}else if(['tools','stats','rules'].includes(view))renderBaseLibraries();else if(view==='tags')renderTags();else if(view==='history')renderHistoryView();else if(view==='creatures')renderCreatures();else if(view==='zones')renderZones();else if(view==='directors')renderDirectors();if(treeVisible())renderGraph();else{nodeEditorRequest=null;endGraphDrag(null,true);collaboration?.watchNodeLocks?.(null);}}
 function renderTags(){$('tagCount').textContent=world.tagDefs.length;$('tagCards').innerHTML=world.tagDefs.length?world.tagDefs.map(tag=>`<div class="definition-row"><div><strong>${esc(tag.name)}</strong>${tag.description?`<p>${esc(tag.description)}</p>`:''}<small class="compact">${tagUsages(tag.id).length} object type / rule / tree references</small></div><button data-edit-tag="${tag.id}">Edit</button></div>`).join(''):empty('No tags yet.');$('tagCards').querySelectorAll('button').forEach(b=>b.onclick=()=>editTag(b.dataset.editTag));}
 function editTag(id,after=null){setRunning(false);const old=tagDef(id),draft=old??{name:'',description:''};modal(old?'Edit tag':'Define a tag',`<div class="form-grid"><label class="field wide">Tag name<input id="tagName" maxlength="40" value="${esc(draft.name)}" placeholder="Your own capability, category, or state"></label><label class="field wide">What is this tag for?<textarea id="tagPurpose" rows="4" maxlength="1000" placeholder="Describe its intended meaning and when it should be used">${esc(draft.description)}</textarea></label></div><div class="form-section">EXPLICIT USES</div>${old?tagUsages(id).map(use=>`<div class="mini-row">${esc(use)}</div>`).join('')||'':''}${old?'<button id="tagAddBehavior">Add rule requiring this tag</button>':''}<div id="formError" class="form-error"></div><div class="dialog-actions">${old?'<button id="deleteTag" class="danger">Delete tag</button>':''}<button id="cancelTag">Cancel</button><button id="saveTag" class="primary">Save tag</button></div>`);$('cancelTag').onclick=()=>{if(after)after();else $('dialog').close();};$('saveTag').onclick=()=>{const name=$('tagName').value.trim(),description=$('tagPurpose').value.trim();if(!name)return error('Give the tag a name.');if(world.tagDefs.some(tag=>tag.id!==id&&tag.name.toLowerCase()===name.toLowerCase()))return error('Another tag already has that name.');if(!old&&world.tagDefs.length>=100)return error('This prototype supports 100 tag definitions.');checkpoint();if(old)Object.assign(old,{name,description});else defineTag(world,name,description);changed();refresh();if(after)after();else $('dialog').close();};if(old)$('tagAddBehavior').onclick=()=>{if($('tagName').value.trim()!==old.name||$('tagPurpose').value.trim()!==old.description)return error('Save your purpose edits before configuring a rule.');chooseOwner(owner=>editRule(owner,null,id));};if(old)$('deleteTag').onclick=()=>{if(world.tools.some(t=>t.rules.some(r=>[r.selfTag,r.otherTag,r.conditionTag,r.tag].includes(id))||t.brain.some(n=>n.tag===id))||world.zones.some(z=>z.tag===id||z.filterTag===id)||world.directors.some(d=>d.watchTag===id||d.rules.some(r=>r.fields?.some(f=>f.source==='subjectTag'&&f.tagId===id))))return error('This tag is referenced by a rule or tree condition. Remove those references first.');checkpoint();world.tagDefs=world.tagDefs.filter(tag=>tag.id!==id);for(const t of world.tools)t.tags=t.tags.filter(tag=>tag!==id);for(const e of world.entities)e.tags=e.tags.filter(tag=>tag!==id);changed();refresh();$('dialog').close();};}
 function editAssignments(t,e){setRunning(false);if(!world.tagDefs.length)return editTag(null,()=>editAssignments(t,e));const target=e??t;modal(e?'Choose instance tags':'Choose object type tags',`<div class="assignment-list">${world.tagDefs.map(tag=>`<label><span><input type="checkbox" data-assignment-tag="${tag.id}" ${target.tags.includes(tag.id)?'checked':''}> ${esc(tag.name)}${tag.description?`<small>${esc(tag.description)}</small>`:''}</span></label>`).join('')}</div><div class="dialog-actions"><button id="cancelAssignments">Cancel</button><button class="primary" id="saveAssignments">Apply selected tags</button></div>`);$('cancelAssignments').onclick=()=>$('dialog').close();$('saveAssignments').onclick=()=>{const tags=[...$('dialogBody').querySelectorAll('[data-assignment-tag]:checked')].map(input=>input.dataset.assignmentTag);if(tags.length>30)return toast('Use up to 30 tags per object.');checkpoint();target.tags=tags;changed();refresh();$('dialog').close();};}
 
 function resetGraphExecution(owner){for(const e of world.entities.filter(e=>e.toolId===owner)){delete e.navigation;delete e.acceptedMessage;delete e.utilityMemory;delete e.sequenceMemory;delete e.waitTimers;}}
-function renderGraph(){const select=$('brainTool');select.innerHTML=selectOptions(world.tools,toolId,'Choose an object type');select.onchange=()=>{toolId=select.value;entityId=world.entities.find(e=>e.toolId===toolId)?.id??null;connecting=null;renderGraph();renderInspector();renderTools();draw();};const t=tool();const instances=world.entities.filter(e=>e.toolId===t?.id);$('brainInstance').innerHTML=selectOptions(instances.map((e,i)=>({id:e.id,name:(i+1)+'. '+(t?.name??'Object')})),entity()?.toolId===t?.id?entityId:'','First placed instance');$('brainInstance').onchange=()=>{entityId=$('brainInstance').value||null;renderInspector();draw();updateBrainStatus(true);};if(!t){$('brainLiveStatus').textContent='Choose an object type to inspect.';$('brainContent').innerHTML=empty('Empty');return;}$('brainContent').innerHTML=`<div class="brain-controls"><label><input id="enableBrain" type="checkbox" ${t.brainEnabled?'checked':''}> Run this behavior tree</label><span>${t.brainEnabled?'Tree controls this object type':'Standalone utility decisions control this object type'}</span><button id="brainRun">${running?'Pause':'Run'}</button><button id="brainStep">Step</button></div><details class="brain-editing-tools" id="brainEditingTools" ${graphToolsOpen||!isSplitWorkspace()?'open':''}><summary>Graph controls</summary><div class="brain-controls"><select id="newNodeType" aria-label="New node type">${options([['sequence','Sequence'],['selector','Selector / fallback'],['utility','Utility selector'],['condition','Condition'],['action','Action']],'sequence')}</select><button id="addBrainNode">＋ Add node</button><button id="importDecisions">Graph from utility decisions</button>${t.kind==='creature'?'<button id="graphCreatureBranch">＋ Scored behavior branch</button><button id="graphCreatureSetup">Creature stats & tags</button>':''}</div></details><div class="brain-watch-controls"><label><input id="brainFollow" type="checkbox" ${followActive?'checked':''}> Follow running node</label><button id="brainCenter">Center current node</button><span class="brain-legend">RUNNING · SUCCESS · FAILURE</span></div><div id="brainGraph"><svg id="brainWires"></svg><div id="brainNodes"></div></div><div class="compact graph-note" id="connectionHint">${connecting?'Choose an input to finish connecting.':'Disconnected nodes do not run. Tree results appear as success, failure, or running.'}</div>`;
-$('brainEditingTools').ontoggle=()=>{graphToolsOpen=$('brainEditingTools').open;};$('brainFollow').onchange=()=>{followActive=$('brainFollow').checked;};$('brainCenter').onclick=()=>followBrainNode(true);if(t.kind==='creature'){$('graphCreatureBranch').onclick=()=>editCreatureUtility(t.id);$('graphCreatureSetup').onclick=()=>editTool(t.id);}$('enableBrain').onchange=e=>{checkpoint();t.brainEnabled=e.target.checked;changed();renderGraph();};$('brainRun').onclick=()=>{$('play').click();$('brainRun').textContent=running?'Pause':'Run';};$('brainStep').onclick=()=>{$('step').click();updateBrainStatus();};$('addBrainNode').onclick=()=>{if(t.brain.length>=60)return toast('Prototype limit: 60 nodes per object type.');checkpoint();const n=makeNode($('newNodeType').value);n.x=330+Math.floor((t.brain.length-1)/5)*245;n.y=30+((t.brain.length-1)%5)*140;t.brain.push(n);changed();renderGraph();editBrainNode(t.id,n.id);};$('importDecisions').onclick=()=>{if(!t.decisions.some(d=>d.enabled))return toast('Create an enabled utility decision on this object type first.');modal('Build graph from utility decisions?',`<div class="dialog-actions"><button id="cancelGraphImport">Cancel</button><button class="primary" id="confirmGraphImport">Build graph</button></div>`);$('cancelGraphImport').onclick=()=>$('dialog').close();$('confirmGraphImport').onclick=()=>{checkpoint();const root=makeNode('utility','root');t.brain=[root];t.edges=[];for(const [i,d]of t.decisions.filter(d=>d.enabled).entries()){const n=Object.assign(makeNode('action'),{label:d.name,scoreStat:d.stat,direction:d.direction,weight:d.enabled?d.weight:0,action:d.action,targetTool:d.targetTool,x:340,y:25+i*140});t.brain.push(n);t.edges.push(['root',n.id]);}t.brainEnabled=true;connecting=null;changed();$('dialog').close();renderGraph();};};
-$('brainNodes').innerHTML=t.brain.map(n=>`<div class="brain-node" data-node="${n.id}" style="left:${n.x*GRAPH_X}px;top:${n.y*GRAPH_Y}px"><div class="brain-node-head">${n.type.toUpperCase()} <span class="node-result" data-result="${n.id}"></span></div><div class="brain-node-body"><strong title="${esc(n.label)}">${esc(n.label)}</strong><small title="${esc(nodeSummary(n))}">${esc(nodeSummary(n))}</small><button data-edit-node="${n.id}">Edit</button></div>${n.id!=='root'?`<button class="brain-port input" data-node-input="${n.id}" aria-label="Connect input of ${esc(n.label)}"></button>`:''}${['sequence','selector','utility'].includes(n.type)?`<button class="brain-port output ${connecting===n.id?'pending':''}" data-node-output="${n.id}" aria-label="Connect output of ${esc(n.label)}"></button>`:''}</div>`).join('');$('brainNodes').querySelectorAll('[data-edit-node]').forEach(b=>b.onclick=()=>editBrainNode(t.id,b.dataset.editNode));$('brainNodes').querySelectorAll('[data-node-output]').forEach(b=>b.onclick=()=>{connecting=b.dataset.nodeOutput;$('connectionHint').textContent='Now click a node input. Escape cancels.';renderGraph();});$('brainNodes').querySelectorAll('[data-node-input]').forEach(b=>b.onclick=()=>{if(!connecting)return toast('Click a parent output first.');if(!canConnect(t,connecting,b.dataset.nodeInput))return toast('That connection is invalid or creates a cycle.');checkpoint();resetGraphExecution(t.id);t.edges.push([connecting,b.dataset.nodeInput]);connecting=null;changed();renderGraph();});$('brainNodes').querySelectorAll('.brain-node').forEach(el=>{el.ondblclick=()=>editBrainNode(t.id,el.dataset.node);el.onpointerdown=e=>{if(e.target.closest('button'))return;setRunning(false);checkpoint();const node=t.brain.find(n=>n.id===el.dataset.node);graphDrag={node,el,x:e.clientX-node.x*GRAPH_X,y:e.clientY-node.y*GRAPH_Y};el.setPointerCapture(e.pointerId);};});renderBrainWires();updateBrainStatus();}
+function nodeLockMessage(lock) {
+  return lock.displayName ? `${lock.displayName} is editing this node.` : 'Another editor is editing this node.';
+}
+function canChangeGraph(toolId, nodeId) {
+  if (!collaboration?.active()) return true;
+  if (!collaboration.canEdit()) {
+    toast('This is a view-only link.');
+    return false;
+  }
+  if (running) {
+    toast('Pause the shared simulation to edit the tree.');
+    return false;
+  }
+  const lock = collaboration.nodeLock?.(toolId, nodeId);
+  if (!lock) return true;
+  toast(nodeLockMessage(lock));
+  return false;
+}
+function refreshNodeLocks() {
+  if (!treeVisible()) return;
+  const graph = $('brainNodes');
+  const t = tool();
+  if (!graph || !t) return;
+  const sharedReadOnly = collaboration?.active() && (running || !collaboration.canEdit());
+  let hasLockedNode = false;
+  graph.querySelectorAll('.brain-node').forEach(element => {
+    const lock = collaboration?.nodeLock?.(t.id, element.dataset.node);
+    const badge = element.querySelector('.node-edit-lock');
+    const edit = element.querySelector('[data-edit-node]');
+    const output = element.querySelector('[data-node-output]');
+    element.classList.toggle('node-locked', Boolean(lock));
+    if (badge) {
+      badge.hidden = !lock;
+      if (lock) badge.textContent = nodeLockMessage(lock);
+    }
+    if (edit) edit.disabled = Boolean(lock || sharedReadOnly);
+    if (output) output.disabled = Boolean(lock || sharedReadOnly);
+    if (lock) hasLockedNode = true;
+  });
+  $('importDecisions').disabled = Boolean(hasLockedNode || sharedReadOnly);
+  $('addBrainNode').disabled = Boolean(sharedReadOnly);
+}
+function releaseNodeEditor(flush = false) {
+  if (!nodeEditor) return;
+  const { toolId, nodeId, edited } = nodeEditor;
+  nodeEditor = null;
+  void collaboration.releaseNodeLock(toolId, nodeId, { flush: flush || edited });
+}
+function blockNodeSave(message) {
+  if (!nodeEditor || !$('dialog').open) return;
+  nodeEditor.invalidated = true;
+  for (const id of ['saveBrainNode', 'deleteBrainNode']) {
+    if ($(id)) $(id).disabled = true;
+  }
+  $('dialogBody').querySelectorAll('[data-order-up], [data-order-down]').forEach(button => {
+    button.disabled = true;
+  });
+  error(message);
+}
+function nodeLockLost({ toolId, nodeId }) {
+  if (graphDrag?.toolId === toolId && graphDrag.nodeId === nodeId) endGraphDrag(null, true);
+  if (nodeEditor?.toolId === toolId && nodeEditor.nodeId === nodeId) {
+    blockNodeSave('Your editing lock expired. Close and reopen this node to edit it again.');
+  }
+  refreshNodeLocks();
+}
+function editableBrainTool(owner, id) {
+  const t = world.tools.find(candidate => candidate.id === owner);
+  if (!t?.brain.some(node => node.id === id)) {
+    error('This node was removed. Close the editor to return to the tree.');
+    return null;
+  }
+  if (collaboration?.active() && (running || nodeEditor?.invalidated ||
+      nodeEditor?.toolId !== owner || nodeEditor.nodeId !== id || !collaboration.ownsNodeLock(owner, id))) {
+    blockNodeSave('Your editing lock is unavailable. Close and reopen this node to edit it again.');
+    return null;
+  }
+  return t;
+}
+function openSharedBrainNode(owner, id) {
+  const request = { toolId: owner, nodeId: id };
+  if (nodeEditorRequest?.toolId === owner && nodeEditorRequest.nodeId === id) return;
+  nodeEditorRequest = request;
+  void (async () => {
+    let lock;
+    try {
+      lock = await collaboration.acquireNodeLock(owner, id);
+    } catch {
+      if (nodeEditorRequest === request) toast('The editing lock could not be acquired. Try again.');
+    }
+    if (nodeEditorRequest !== request) {
+      if (lock?.acquired) void collaboration.releaseNodeLock(owner, id, { flush: false });
+      return;
+    }
+    nodeEditorRequest = null;
+    if (!lock) return;
+    if (!lock.acquired) return toast(nodeLockMessage(lock));
+    if (!treeVisible() || running || toolId !== owner ||
+        !world.tools.find(t => t.id === owner)?.brain.some(node => node.id === id)) {
+      void collaboration.releaseNodeLock(owner, id, { flush: false });
+      return;
+    }
+    nodeEditor = request;
+    editing('behavior-node', id, 'behavior-tree');
+    renderBrainNodeEditor(owner, id);
+  })();
+}
+function renderGraph(){const select=$('brainTool');select.innerHTML=selectOptions(world.tools,toolId,'Choose an object type');select.onchange=()=>{nodeEditorRequest=null;endGraphDrag(null,true);toolId=select.value;entityId=world.entities.find(e=>e.toolId===toolId)?.id??null;connecting=null;renderGraph();renderInspector();renderTools();draw();};const t=tool();collaboration?.watchNodeLocks?.(t?.id??null);const instances=world.entities.filter(e=>e.toolId===t?.id);$('brainInstance').innerHTML=selectOptions(instances.map((e,i)=>({id:e.id,name:(i+1)+'. '+(t?.name??'Object')})),entity()?.toolId===t?.id?entityId:'','First placed instance');$('brainInstance').onchange=()=>{entityId=$('brainInstance').value||null;renderInspector();draw();updateBrainStatus(true);};if(!t){$('brainLiveStatus').textContent='Choose an object type to inspect.';$('brainContent').innerHTML=empty('Empty');return;}$('brainContent').innerHTML=`<div class="brain-controls"><label><input id="enableBrain" type="checkbox" ${t.brainEnabled?'checked':''}> Run this behavior tree</label><span>${t.brainEnabled?'Tree controls this object type':'Standalone utility decisions control this object type'}</span><button id="brainRun">${running?'Pause':'Run'}</button><button id="brainStep">Step</button></div><details class="brain-editing-tools" id="brainEditingTools" ${graphToolsOpen||!isSplitWorkspace()?'open':''}><summary>Graph controls</summary><div class="brain-controls"><select id="newNodeType" aria-label="New node type">${options([['sequence','Sequence'],['selector','Selector / fallback'],['utility','Utility selector'],['condition','Condition'],['action','Action']],'sequence')}</select><button id="addBrainNode">＋ Add node</button><button id="importDecisions">Graph from utility decisions</button>${t.kind==='creature'?'<button id="graphCreatureBranch">＋ Scored behavior branch</button><button id="graphCreatureSetup">Creature stats & tags</button>':''}</div></details><div class="brain-watch-controls"><label><input id="brainFollow" type="checkbox" ${followActive?'checked':''}> Follow running node</label><button id="brainCenter">Center current node</button><span class="brain-legend">RUNNING · SUCCESS · FAILURE</span></div><div id="brainGraph"><svg id="brainWires"></svg><div id="brainNodes"></div></div><div class="compact graph-note" id="connectionHint">${connecting?'Choose an input to finish connecting.':'Disconnected nodes do not run. Tree results appear as success, failure, or running.'}</div>`;
+$('brainEditingTools').ontoggle=()=>{graphToolsOpen=$('brainEditingTools').open;};$('brainFollow').onchange=()=>{followActive=$('brainFollow').checked;};$('brainCenter').onclick=()=>followBrainNode(true);if(t.kind==='creature'){$('graphCreatureBranch').onclick=()=>editCreatureUtility(t.id);$('graphCreatureSetup').onclick=()=>editTool(t.id);}$('enableBrain').onchange=e=>{checkpoint();t.brainEnabled=e.target.checked;changed();renderGraph();};$('brainRun').onclick=()=>{$('play').click();$('brainRun').textContent=running?'Pause':'Run';};$('brainStep').onclick=()=>{$('step').click();updateBrainStatus();};$('addBrainNode').onclick=()=>{if(!canChangeGraph(t.id))return;if(t.brain.length>=60)return toast('Prototype limit: 60 nodes per object type.');checkpoint();const n=makeNode($('newNodeType').value);n.x=330+Math.floor((t.brain.length-1)/5)*245;n.y=30+((t.brain.length-1)%5)*140;t.brain.push(n);changed();renderGraph();editBrainNode(t.id,n.id);};$('importDecisions').onclick=()=>{if(!t.decisions.some(d=>d.enabled))return toast('Create an enabled utility decision on this object type first.');modal('Build graph from utility decisions?',`<div class="dialog-actions"><button id="cancelGraphImport">Cancel</button><button class="primary" id="confirmGraphImport">Build graph</button></div>`);$('cancelGraphImport').onclick=()=>$('dialog').close();$('confirmGraphImport').onclick=()=>{if(!canChangeGraph(t.id))return;const live=world.tools.find(candidate=>candidate.id===t.id);if(!live)return;if(live.brain.some(node=>collaboration?.nodeLock?.(live.id,node.id)))return toast('Wait until the other editors finish editing this tree.');checkpoint();const root=makeNode('utility','root');live.brain=[root];live.edges=[];for(const [i,d]of live.decisions.filter(d=>d.enabled).entries()){const n=Object.assign(makeNode('action'),{label:d.name,scoreStat:d.stat,direction:d.direction,weight:d.enabled?d.weight:0,action:d.action,targetTool:d.targetTool,x:340,y:25+i*140});live.brain.push(n);live.edges.push(['root',n.id]);}live.brainEnabled=true;connecting=null;changed();$('dialog').close();renderGraph();};};
+$('brainNodes').innerHTML=t.brain.map(n=>`<div class="brain-node" data-node="${n.id}" style="left:${n.x*GRAPH_X}px;top:${n.y*GRAPH_Y}px"><div class="brain-node-head">${n.type.toUpperCase()} <span class="node-result" data-result="${n.id}"></span></div><div class="brain-node-body"><strong title="${esc(n.label)}">${esc(n.label)}</strong><small title="${esc(nodeSummary(n))}">${esc(nodeSummary(n))}</small><small class="node-edit-lock" hidden></small><button data-edit-node="${n.id}">Edit</button></div>${n.id!=='root'?`<button class="brain-port input" data-node-input="${n.id}" aria-label="Connect input of ${esc(n.label)}"></button>`:''}${['sequence','selector','utility'].includes(n.type)?`<button class="brain-port output ${connecting===n.id?'pending':''}" data-node-output="${n.id}" aria-label="Connect output of ${esc(n.label)}"></button>`:''}</div>`).join('');$('brainNodes').querySelectorAll('[data-edit-node]').forEach(b=>b.onclick=()=>editBrainNode(t.id,b.dataset.editNode));$('brainNodes').querySelectorAll('[data-node-output]').forEach(b=>b.onclick=()=>{if(!canChangeGraph(t.id,b.dataset.nodeOutput))return;connecting=b.dataset.nodeOutput;$('connectionHint').textContent='Now click a node input. Escape cancels.';renderGraph();});$('brainNodes').querySelectorAll('[data-node-input]').forEach(b=>b.onclick=()=>{if(!connecting)return toast('Click a parent output first.');if(!canChangeGraph(t.id,connecting))return;if(!canConnect(t,connecting,b.dataset.nodeInput))return toast('That connection is invalid or creates a cycle.');checkpoint();resetGraphExecution(t.id);t.edges.push([connecting,b.dataset.nodeInput]);connecting=null;changed();renderGraph();});$('brainNodes').querySelectorAll('.brain-node').forEach(el=>{el.ondblclick=()=>editBrainNode(t.id,el.dataset.node);el.onpointerdown=e=>beginGraphDrag(e,t.id,el);});renderGraphDrag();renderBrainWires();updateBrainStatus();refreshNodeLocks();}
 function nodeSummary(n){if(n.type==='sequence')return n.sequenceMode==='memory'?'Continue running child, then advance':'Recheck children every tick';if(n.type==='condition'&&n.condition==='target')return (n.slot??'destination')+' · '+(n.targetCheck??'present');if(n.type==='action'&&['chooseTarget','moveTarget','rememberTarget','clearTarget','acknowledge'].includes(n.action))return n.action+' · '+(n.slot??'destination');if(n.type==='action'&&n.action==='wait')return (n.waitMin??2)+'–'+(n.waitMax??6)+' ticks';if(n.type==='action'&&n.action==='patrol')return 'Choose among '+(n.patrolZones?.length??0)+' areas · '+(n.routeStyle??'shortest')+' routes';if(n.type==='condition'&&n.condition==='message')return 'Message '+n.messageKey+' · '+n.messageCheck;if(n.type==='action'&&n.action==='directive')return 'Follow '+n.messageKey;if(n.type==='condition'&&n.condition==='zone')return (world.zones.find(z=>z.id===n.zoneId)?.name??'Choose zone')+' · '+n.zoneMode;if(n.type==='action'&&n.action==='zone')return 'Go to '+(world.zones.find(z=>z.id===n.zoneId)?.name??'zone');if(n.type==='condition')return n.condition==='tag'?`${tagDef(n.tag)?.name??'Choose tag'} ${n.tagMode}`:`${world.stats.find(s=>s.id===n.stat)?.name??'Choose stat'} ${n.op} ${n.threshold}`;if(n.type==='action')return n.action==='rule'?tool()?.rules.find(r=>r.id===n.ruleId)?.name??'Choose rule':n.action;return n.type==='utility'?'Score children, try strongest first':n.type==='sequence'?'Run children in order until failure':'Try children until one succeeds';}
-function renderBrainWires(){const t=tool();if(!t||!$('brainWires'))return;const width=Math.max(1800,...t.brain.map(n=>n.x*GRAPH_X+330)),height=Math.max(1500,...t.brain.map(n=>n.y*GRAPH_Y+230));for(const id of ['brainWires','brainNodes']){ $(id).style.width=width+'px';$(id).style.height=height+'px';}$('brainWires').innerHTML=t.edges.map(([a,b],i)=>{const from=t.brain.find(n=>n.id===a),to=t.brain.find(n=>n.id===b);if(!from||!to)return '';const x=from.x*GRAPH_X+GRAPH_NODE_WIDTH,y=from.y*GRAPH_Y+GRAPH_PORT_Y,tx=to.x*GRAPH_X,ty=to.y*GRAPH_Y+GRAPH_PORT_Y;return `<path class="brain-wire" data-brain-edge="${i}" d="M ${x} ${y} C ${x+80} ${y}, ${tx-80} ${ty}, ${tx} ${ty}"/>`;}).join('');$('brainWires').querySelectorAll('path').forEach(p=>p.onclick=()=>{checkpoint();resetGraphExecution(t.id);t.edges.splice(Number(p.dataset.brainEdge),1);changed();renderGraph();});}
+function renderBrainWires(positionsOnly = false) {
+  const t = tool(), wires = $('brainWires');
+  if (!t || !wires) return;
+  const nodes = new Map(t.brain.map(n => [n.id, n]));
+  const drag = graphDrag?.toolId === t.id && graphDrag.moved ? graphDrag : null;
+  if (drag && nodes.has(drag.nodeId)) nodes.set(drag.nodeId, drag);
+  let width = 1800, height = 1500;
+  for (const node of nodes.values()) {
+    width = Math.max(width, node.x * GRAPH_X + 330);
+    height = Math.max(height, node.y * GRAPH_Y + 230);
+  }
+  for (const element of [wires, $('brainNodes')]) {
+    element.style.width = width + 'px';
+    element.style.height = height + 'px';
+  }
+  function wirePath(a, b) {
+    const from = nodes.get(a), to = nodes.get(b);
+    if (!from || !to) return '';
+    const x = from.x * GRAPH_X + GRAPH_NODE_WIDTH, y = from.y * GRAPH_Y + GRAPH_PORT_Y;
+    const tx = to.x * GRAPH_X, ty = to.y * GRAPH_Y + GRAPH_PORT_Y;
+    return `M ${x} ${y} C ${x+80} ${y}, ${tx-80} ${ty}, ${tx} ${ty}`;
+  }
+  if (positionsOnly && drag) {
+    t.edges.forEach(([a, b], index) => {
+      if (drag.nodeId === a || drag.nodeId === b) {
+        wires.querySelector(`[data-brain-edge="${index}"]`)?.setAttribute('d', wirePath(a, b));
+      }
+    });
+    return;
+  }
+  wires.innerHTML = t.edges.map(([a, b], index) => {
+    const path = wirePath(a, b);
+    return path ? `<path class="brain-wire" data-brain-edge="${index}" d="${path}"/>` : '';
+  }).join('');
+  wires.querySelectorAll('path').forEach(path => path.onclick = () => {
+    const index = Number(path.dataset.brainEdge);
+    if (!t.edges[index] || !canChangeGraph(t.id, t.edges[index][0])) return;
+    if (!collaboration?.active()) checkpoint();
+    resetGraphExecution(t.id);
+    t.edges.splice(index, 1);
+    changed();
+    renderGraph();
+  });
+}
 function watchedEntity(){const t=tool();return entity()?.toolId===t?.id?entity():world.entities.find(e=>e.toolId===t?.id);}
 function updateBrainStatus(follow=false){if(!treeVisible())return;if($('brainRun'))$('brainRun').textContent=running?'Pause':'Run';const t=tool(),e=watchedEntity();$('brainLiveStatus').textContent=e?'Tick '+world.tick+' · '+(t?.name??'Object')+' ('+e.x+', '+e.y+') · '+e.action:'No placed instance of this object type. Draw one on the board to watch it.';$('brainNodes')?.querySelectorAll('.brain-node').forEach(el=>{const result=e?.nodeStatus?.[el.dataset.node]??'';el.classList.toggle('visited',Boolean(result));for(const state of ['running','success','failure'])el.classList.toggle('state-'+state,result===state);el.dataset.state=result;const badge=$('brainNodes').querySelector('[data-result="'+el.dataset.node+'"]');if(badge)badge.textContent=result?result.toUpperCase():'';});$('brainWires')?.querySelectorAll('[data-brain-edge]').forEach(el=>{const edge=t?.edges[Number(el.dataset.brainEdge)],result=edge?e?.nodeStatus?.[edge[1]]:'';el.classList.toggle('wire-running',result==='running');el.classList.toggle('wire-failure',result==='failure');});if(follow&&followActive)followBrainNode();}
 function followBrainNode(force=false){if(!treeVisible()||!force&&!followActive)return;const t=tool(),e=watchedEntity(),graph=$('brainGraph');if(!t||!e||!graph)return;const nodes=(e.activeNodes??[]).map(id=>t.brain.find(n=>n.id===id)).filter(Boolean),n=[...nodes].reverse().find(n=>n.type==='action'&&e.nodeStatus?.[n.id]==='running')??[...nodes].reverse().find(n=>n.type==='action')??nodes[0];if(!n)return;const rect=graph.getBoundingClientRect(),x=n.x*GRAPH_X,y=n.y*GRAPH_Y,left=graph.scrollLeft??0,top=graph.scrollTop??0;let nx=left,ny=top;if(force||x<left+15||x+GRAPH_NODE_WIDTH>left+rect.width-15)nx=Math.max(0,x-(rect.width-GRAPH_NODE_WIDTH)/2);if(force||y<top+15||y+195>top+rect.height-15)ny=Math.max(0,y-(rect.height-195)/2);graph.scrollTo({left:nx,top:ny,behavior:'auto'});}
-window.addEventListener('pointermove',e=>{if(!graphDrag)return;graphDrag.node.x=Math.max(10,Math.min(4000,(e.clientX-graphDrag.x)/GRAPH_X));graphDrag.node.y=Math.max(10,Math.min(4000,(e.clientY-graphDrag.y)/GRAPH_Y));graphDrag.el.style.left=graphDrag.node.x*GRAPH_X+'px';graphDrag.el.style.top=graphDrag.node.y*GRAPH_Y+'px';requestBrainWires();});window.addEventListener('pointerup',()=>{if(graphDrag){graphDrag=null;changed();requestBrainWires();}});
-function editBrainNode(owner,id){setRunning(false);const t=world.tools.find(t=>t.id===owner),n=structuredClone(t.brain.find(n=>n.id===id)),children=t.edges.filter(([a])=>a===id).map(([,b])=>t.brain.find(n=>n.id===b));const actions=[['idle','Do nothing / succeed'],['chooseTarget','Choose a point → store in memory'],['moveTarget','Move to a stored location'],['wait','Wait a chosen duration'],['rememberTarget','Record a stored location in history'],['clearTarget','Clear a stored location'],['clearHistory','Clear a location history'],['acknowledge','Acknowledge the message stored with a location'],['rule','Apply an interaction rule'],['interact','Interact with a nearby object'],['wander','Take a random adjacent step'],['zone','Move into a zone (any-cell / legacy point mode)']];if(['patrol','directive','seek'].includes(n.action))actions.push([n.action,'Legacy bundled '+n.action+' (existing node)']);
+function beginGraphDrag(event, owner, element) {
+  if (event.button !== 0 || event.target.closest('button') || graphDrag || nodeEditorRequest || pendingGraphDrag) return;
+  const nodeId = element.dataset.node;
+  if (!canChangeGraph(owner, nodeId)) return;
+  const node = tool()?.brain.find(candidate => candidate.id === nodeId);
+  if (!node) return;
+  const shared = Boolean(collaboration?.active());
+  graphDrag = {
+    toolId: owner, nodeId, element, shared, pointerId: event.pointerId,
+    startX: event.clientX, startY: event.clientY,
+    clientX: event.clientX, clientY: event.clientY,
+    initialX: node.x, initialY: node.y,
+    x: node.x, y: node.y, ready: !shared, moved: false
+  };
+  element.setPointerCapture(event.pointerId);
+}
+function renderGraphDrag() {
+  const drag = graphDrag;
+  if (!drag?.moved || drag.toolId !== toolId) return;
+  if (!drag.element.isConnected) {
+    const element = $('brainNodes')?.querySelector(`[data-node="${drag.nodeId}"]`);
+    if (!element) return;
+    drag.element = element;
+  }
+  drag.element.style.left = drag.x * GRAPH_X + 'px';
+  drag.element.style.top = drag.y * GRAPH_Y + 'px';
+}
+function previewGraphDrag(drag) {
+  drag.x = Math.max(0, Math.min(4000, drag.initialX + (drag.clientX - drag.startX) / GRAPH_X));
+  drag.y = Math.max(0, Math.min(4000, drag.initialY + (drag.clientY - drag.startY) / GRAPH_Y));
+  drag.moved = true;
+  renderGraphDrag();
+  requestBrainWires();
+}
+async function acquireGraphDrag(drag) {
+  pendingGraphDrag = drag;
+  try {
+    const lock = await collaboration.acquireNodeLock(drag.toolId, drag.nodeId);
+    if (!lock.acquired) {
+      if (graphDrag === drag) {
+        graphDrag = null;
+        toast(nodeLockMessage(lock));
+      }
+      return;
+    }
+    if (graphDrag !== drag) {
+      await collaboration.releaseNodeLock(drag.toolId, drag.nodeId, { flush: false });
+      return;
+    }
+    const current = tool()?.brain.find(node => node.id === drag.nodeId);
+    if (!current || running || toolId !== drag.toolId) {
+      graphDrag = null;
+      await collaboration.releaseNodeLock(drag.toolId, drag.nodeId, { flush: false });
+      return;
+    }
+    drag.initialX = current.x;
+    drag.initialY = current.y;
+    drag.ready = true;
+    previewGraphDrag(drag);
+    if (drag.released) endGraphDrag(null);
+  } catch {
+    if (graphDrag === drag) {
+      graphDrag = null;
+      toast('The editing lock could not be acquired. Try again.');
+    }
+  } finally {
+    pendingGraphDrag = null;
+  }
+}
+function moveGraphDrag(event) {
+  const drag = graphDrag;
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  drag.clientX = event.clientX;
+  drag.clientY = event.clientY;
+  const distance = Math.max(Math.abs(drag.clientX - drag.startX), Math.abs(drag.clientY - drag.startY));
+  if (!drag.moved && distance < 3) return;
+  if (drag.ready) {
+    if (!drag.shared && !drag.moved) setRunning(false);
+    previewGraphDrag(drag);
+  } else if (!pendingGraphDrag) {
+    void acquireGraphDrag(drag);
+  }
+}
+function endGraphDrag(event, canceled = false) {
+  const drag = graphDrag;
+  if (!drag || (event && event.pointerId !== drag.pointerId)) return;
+  if (!drag.ready && pendingGraphDrag === drag && !canceled) {
+    drag.released = true;
+    return;
+  }
+  graphDrag = null;
+  if (!drag.ready) return;
+  const node = toolId === drag.toolId && tool()?.brain.find(candidate => candidate.id === drag.nodeId);
+  const ownsLock = drag.shared && collaboration.ownsNodeLock(drag.toolId, drag.nodeId);
+  const commit = !canceled && drag.moved && node && (!drag.shared || ownsLock && !running);
+  if (commit) {
+    if (!drag.shared) checkpoint();
+    node.x = drag.x;
+    node.y = drag.y;
+    changed();
+  }
+  if (ownsLock) void collaboration.releaseNodeLock(drag.toolId, drag.nodeId, { flush: Boolean(commit) });
+  if (drag.moved && treeVisible()) {
+    if (!commit && node) {
+      drag.element.style.left = node.x * GRAPH_X + 'px';
+      drag.element.style.top = node.y * GRAPH_Y + 'px';
+    }
+    requestBrainWires();
+  }
+}
+window.addEventListener('pointermove', moveGraphDrag);
+window.addEventListener('pointerup', endGraphDrag);
+window.addEventListener('pointercancel', event => endGraphDrag(event, true));
+function editBrainNode(owner, id) {
+  if (!canChangeGraph(owner, id)) return;
+  if (collaboration?.active()) {
+    if (graphDrag || nodeEditor || pendingGraphDrag) return;
+    openSharedBrainNode(owner, id);
+    return;
+  }
+  setRunning(false);
+  renderBrainNodeEditor(owner, id);
+}
+function renderBrainNodeEditor(owner,id){const t=world.tools.find(t=>t.id===owner),node=t?.brain.find(candidate=>candidate.id===id);if(!node)return;const n=structuredClone(node),children=t.edges.filter(([a])=>a===id).map(([,b])=>t.brain.find(n=>n.id===b));const actions=[['idle','Do nothing / succeed'],['chooseTarget','Choose a point → store in memory'],['moveTarget','Move to a stored location'],['wait','Wait a chosen duration'],['rememberTarget','Record a stored location in history'],['clearTarget','Clear a stored location'],['clearHistory','Clear a location history'],['acknowledge','Acknowledge the message stored with a location'],['rule','Apply an interaction rule'],['interact','Interact with a nearby object'],['wander','Take a random adjacent step'],['zone','Move into a zone (any-cell / legacy point mode)']];if(['patrol','directive','seek'].includes(n.action))actions.push([n.action,'Legacy bundled '+n.action+' (existing node)']);
 modal('Configure '+n.type+' node',`<div class="form-grid"><label class="field">Label<input id="nodeLabel" maxlength="80" value="${esc(n.label)}"></label><label class="field">Node type<select id="nodeType">${options((id==='root'?[['selector','Selector'],['sequence','Sequence'],['utility','Utility selector']]:[['selector','Selector'],['sequence','Sequence'],['utility','Utility selector'],['condition','Condition'],['action','Action']]),n.type)}</select></label><label class="field">Graph X<input id="nodePosX" type="number" min="0" max="4000" value="${n.x}"></label><label class="field">Graph Y<input id="nodePosY" type="number" min="0" max="4000" value="${n.y}"></label></div>
 <div class="form-section">SEQUENCE EXECUTION</div><label class="field">Sequence mode<select id="nodeSequenceMode">${options([['reactive','Recheck from the first child each tick'],['memory','Continue at the running child; advance after success']],n.sequenceMode??'reactive')}</select></label><label class="field"><span><input id="nodeResetInterrupted" type="checkbox" ${n.resetOnInterrupt!==false?'checked':''}> Restart a sequence / wait after another branch interrupts it</span></label>
 <div class="form-section">CONDITION</div><div class="form-grid"><label class="field">Read<select id="nodeCondition">${options([['stat','An assigned stat'],['tag','A tag'],['zone','Zone membership'],['message','A director message'],['target','A stored location']],n.condition)}</select></label><label class="field">Stat<select id="nodeStat">${selectOptions(ownedStats(t),n.stat)}</select></label><label class="field">Comparison<select id="nodeOp">${options([['<','<'],['<=','≤'],['>','>'],['>=','≥'],['==','='],['!=','≠']],n.op)}</select></label><label class="field">Threshold<input id="nodeThreshold" type="number" value="${n.threshold}"></label><label class="field">Tag<select id="nodeTag">${selectOptions(world.tagDefs,n.tag)}</select></label><label class="field">Tag check<select id="nodeTagMode">${options([['present','Present'],['absent','Absent']],n.tagMode)}</select></label><label class="field">Zone<select id="nodeZone">${selectOptions(world.zones,n.zoneId)}</select></label><label class="field">Zone check<select id="nodeZoneMode">${options([['inside','Inside'],['outside','Outside']],n.zoneMode)}</select></label><label class="field">Message name<input id="nodeMessageKey" maxlength="60" value="${esc(n.messageKey)}"></label><label class="field">Message data name<input id="nodeMessageField" maxlength="40" value="${esc(n.messageField??'')}"></label><label class="field">Location data name<input id="nodeMessageTargetField" maxlength="40" value="${esc(n.messageTargetField??'zone')}"></label><label class="field">Compare text<input id="nodeMessageText" maxlength="500" value="${esc(n.messageText??'')}"></label><label class="field"><span><input id="nodeMessageBoolean" type="checkbox" ${n.messageBoolean!==false?'checked':''}> Compare with true</span></label><label class="field">Message check<select id="nodeMessageCheck">${options([['present','Present'],['absent','Absent'],['value','Compare number data'],['text','Compare text data'],['boolean','Compare boolean data'],['fieldPresent','Data exists'],['fieldAbsent','Data absent']],n.messageCheck??'present')}</select></label><label class="field">Stored location check<select id="nodeTargetCheck">${options([['present','Exists'],['absent','Does not exist'],['valid','Is usable / message is active'],['reached','Creature is at this location']],n.targetCheck??'present')}</select></label></div>
@@ -185,13 +465,42 @@ modal('Configure '+n.type+' node',`<div class="form-grid"><label class="field">L
 <div class="form-section">MOVEMENT AND WAITING</div><div class="form-grid"><label class="field">Route<select id="nodeRouteStyle">${options([['shortest','Shortest'],['varied','Varied, stable for this chosen point']],n.routeStyle??'shortest')}</select></label><label class="field"><span><input id="nodeDiagonal" type="checkbox" ${n.diagonal?'checked':''}> Allow diagonals without cutting blocked corners</span></label><label class="field">Minimum wait ticks<input id="nodeWaitMin" type="number" min="0" max="1000" value="${n.waitMin??2}"></label><label class="field">Maximum wait ticks<input id="nodeWaitMax" type="number" min="0" max="1000" value="${n.waitMax??6}"></label><label class="field">Adjacent-step radius (0 = unbounded)<input id="nodeWanderRadius" type="number" min="0" max="30" value="${n.wanderRadius??0}"></label></div>
 <div class="form-section">UTILITY SCORING AND COMMITMENT</div><div class="form-grid"><label class="field">Stat<select id="nodeScoreStat">${selectOptions(ownedStats(t),n.scoreStat,'Constant weight')}</select></label><label class="field">Prefer<select id="nodeDirection">${options([['low','Low values'],['high','High values']],n.direction)}</select></label><label class="field">Weight<input id="nodeWeight" type="number" min="0" max="10" step="0.1" value="${n.weight}"></label><label class="field">Message score source<select id="nodeMessageScore">${options([['field','Named number data'],['weight','Legacy priority data'],['value','Legacy value data']],n.messageScore??'weight')}</select></label><label class="field">Message score multiplier<input id="nodeMessageScale" type="number" min="0" max="100" step="0.1" value="${n.messageScale??1}"></label><label class="field">Zone modifier<select id="nodeScoreZone">${selectOptions(world.zones,n.scoreZone,'None')}</select></label><label class="field">Apply when<select id="nodeScoreZoneMode">${options([['inside','Inside'],['outside','Outside']],n.scoreZoneMode)}</select></label><label class="field">Zone multiplier<input id="nodeZoneMultiplier" type="number" min="0" max="10" step="0.1" value="${n.zoneMultiplier??1}"></label><label class="field"><span><input id="nodeCommitRunning" type="checkbox" ${n.commitRunning?'checked':''}> Utility selector continues its running child</span></label><label class="field">Maximum commitment ticks<input id="nodeCommitTicks" type="number" min="1" max="10000" value="${n.commitTicks??120}"></label><label class="field">Stronger interruption margin<input id="nodeInterruptMargin" type="number" min="0" max="100" step="0.1" value="${n.interruptMargin??1}"></label></div>
 <details class="${['patrol','directive','zone','seek'].includes(n.action)?'':'hidden'}" ${['patrol','directive','zone','seek'].includes(n.action)?'open':''}><summary>Older bundled-action settings (compatibility)</summary><div class="form-grid"><label class="field">Legacy zone arrival<select id="nodeGoalMode">${options([['area','Any cell'],['point','Chosen point']],n.goalMode??'area')}</select></label><label class="field"><span><input id="nodeFinishGoal" type="checkbox" ${n.finishGoal?'checked':''}> Finish accepted legacy input goal</span></label><label class="field"><span><input id="nodeConsumeMessage" type="checkbox" ${n.consumeMessage!==false?'checked':''}> Consume legacy input on arrival</span></label><div class="field wide">Legacy patrol zones<div class="assignment-list">${world.zones.map(z=>`<label><input type="checkbox" data-patrol-zone="${z.id}" ${n.patrolZones?.includes(z.id)?'checked':''}> ${esc(z.name)}</label>`).join('')}</div></div><label class="field">Legacy pause min<input id="nodePauseMin" type="number" value="${n.pauseMin??2}"></label><label class="field">Legacy pause max<input id="nodePauseMax" type="number" value="${n.pauseMax??6}"></label></div></details>
-<div class="form-section">CHILD ORDER</div>${children.map((child,i)=>`<div class="mini-row"><span>${i+1}. ${esc(child.label)}</span><button data-order-up="${child.id}">↑</button><button data-order-down="${child.id}">↓</button></div>`).join('')}<div id="formError" class="form-error"></div><div class="dialog-actions">${id!=='root'?'<button id="deleteBrainNode" class="danger">Delete node</button>':''}<button id="cancelNode">Cancel</button><button class="primary" id="saveBrainNode">Save node</button></div>`);
+<div class="form-section">CHILD ORDER</div>${children.map((child,i)=>`<div class="mini-row"><span>${i+1}. ${esc(child.label)}</span><button data-order-up="${child.id}">↑</button><button data-order-down="${child.id}">↓</button></div>`).join('')}<div id="formError" class="form-error"></div><div class="dialog-actions">${id!=='root'?'<button id="deleteBrainNode" class="danger">Delete node</button>':''}<button id="cancelNode">Cancel</button><button class="primary" id="saveBrainNode">Save node</button></div>`,'EDITOR',true);
 function fields(){const type=$('nodeType').value,condition=$('nodeCondition').value,action=$('nodeAction').value;$('pointSelectionSettings').classList.toggle('hidden',type!=='action'||action!=='chooseTarget');for(const id of ['nodeSequenceMode'])$(id).disabled=type!=='sequence';for(const id of ['nodeCommitRunning','nodeCommitTicks','nodeInterruptMargin'])$(id).disabled=type!=='utility';$('nodeAction').disabled=type!=='action';$('nodeMessageCheck').disabled=type!=='condition'||condition!=='message';$('nodeTargetCheck').disabled=type!=='condition'||condition!=='target';$('nodeZone').disabled=!((type==='condition'&&condition==='zone')||(type==='action'&&action==='zone'));$('nodeZoneMode').disabled=type!=='condition'||condition!=='zone';$('nodeStat').disabled=type!=='condition'||condition!=='stat';for(const id of ['nodeTag','nodeTagMode'])$(id).disabled=type!=='condition'||condition!=='tag';for(const id of ['nodeOp','nodeThreshold'])$(id).disabled=type!=='condition'||!(condition==='stat'||condition==='message'&&['value','number','text'].includes($('nodeMessageCheck').value));}fields();for(const id of ['nodeType','nodeCondition','nodeAction','nodeMessageCheck','nodeSelectionSource'])$(id).onchange=fields;$('cancelNode').onclick=()=>$('dialog').close();
-$('saveBrainNode').onclick=()=>{const map={label:'nodeLabel',type:'nodeType',condition:'nodeCondition',stat:'nodeStat',op:'nodeOp',tag:'nodeTag',tagMode:'nodeTagMode',zoneId:'nodeZone',zoneMode:'nodeZoneMode',messageKey:'nodeMessageKey',messageField:'nodeMessageField',messageTargetField:'nodeMessageTargetField',messageText:'nodeMessageText',messageCheck:'nodeMessageCheck',targetCheck:'nodeTargetCheck',action:'nodeAction',targetTool:'nodeTarget',ruleId:'nodeRule',slot:'nodeSlot',originSlot:'nodeOriginSlot',historyKey:'nodeHistoryKey',selectionSource:'nodeSelectionSource',zoneRelation:'nodeZoneRelation',choosePolicy:'nodeChoosePolicy',historyMode:'nodeHistoryMode',sequenceMode:'nodeSequenceMode',routeStyle:'nodeRouteStyle',scoreStat:'nodeScoreStat',direction:'nodeDirection',messageScore:'nodeMessageScore',scoreZone:'nodeScoreZone',scoreZoneMode:'nodeScoreZoneMode',goalMode:'nodeGoalMode'};for(const [key,id]of Object.entries(map))n[key]=$(id).value.trim();for(const [key,id]of Object.entries({x:'nodePosX',y:'nodePosY',threshold:'nodeThreshold',historyLimit:'nodeHistoryLimit',radius:'nodeRadius',minTravel:'nodeMinTravel',avoidRecent:'nodeAvoidRecent',waitMin:'nodeWaitMin',waitMax:'nodeWaitMax',wanderRadius:'nodeWanderRadius',weight:'nodeWeight',messageScale:'nodeMessageScale',zoneMultiplier:'nodeZoneMultiplier',commitTicks:'nodeCommitTicks',interruptMargin:'nodeInterruptMargin',pauseMin:'nodePauseMin',pauseMax:'nodePauseMax'}))n[key]=num(id);for(const [key,id]of Object.entries({messageBoolean:'nodeMessageBoolean',resetOnInterrupt:'nodeResetInterrupted',ruleNoopSuccess:'nodeRuleNoop',requireLiveInput:'nodeRequireLive',historyFallback:'nodeHistoryFallback',diagonal:'nodeDiagonal',commitRunning:'nodeCommitRunning',finishGoal:'nodeFinishGoal',consumeMessage:'nodeConsumeMessage'}))n[key]=$(id).checked;n.selectionZones=[...$('dialogBody').querySelectorAll('[data-selection-zone]:checked')].map(el=>el.dataset.selectionZone);n.patrolZones=[...$('dialogBody').querySelectorAll('[data-patrol-zone]:checked')].map(el=>el.dataset.patrolZone);
-if(!n.label)return error('Give this node a label.');if(n.type==='condition'&&n.condition==='stat'&&!n.stat)return error('Choose the condition stat.');if(n.type==='condition'&&n.condition==='tag'&&!n.tag)return error('Choose a condition tag.');if(n.action==='chooseTarget'&&n.selectionSource==='zones'&&!n.selectionZones.length)return error('Choose candidate zones.');if(((n.type==='condition'&&n.condition==='message')||n.action==='directive'||n.action==='chooseTarget'&&n.selectionSource==='message')&&!n.messageKey)return error('Name the message.');if(n.action==='rule'&&!n.ruleId)return error('Choose a behavior-only rule.');const candidate=structuredClone(world),ct=candidate.tools.find(t=>t.id===owner);ct.brain[ct.brain.findIndex(v=>v.id===id)]=n;if(['action','condition'].includes(n.type))ct.edges=ct.edges.filter(([a])=>a!==id);if(!validWorld(candidate))return error('Check memory names, selected references and numeric ranges. Memory names start with a letter and use letters, numbers, underscores or hyphens; wait maximum must be at least minimum.');checkpoint();t.brain=ct.brain;t.edges=ct.edges;for(const e of world.entities.filter(e=>e.toolId===owner)){delete e.navigation;delete e.acceptedMessage;delete e.utilityMemory;delete e.sequenceMemory;delete e.waitTimers;}changed();renderGraph();renderInspector();$('dialog').close();};if(id!=='root')$('deleteBrainNode').onclick=()=>{checkpoint();resetGraphExecution(t.id);t.brain=t.brain.filter(n=>n.id!==id);t.edges=t.edges.filter(([a,b])=>a!==id&&b!==id);changed();renderGraph();$('dialog').close();};function reorder(child,direction){const indices=t.edges.map((edge,i)=>({edge,i})).filter(x=>x.edge[0]===id),i=indices.findIndex(x=>x.edge[1]===child),other=i+direction;if(other<0||other>=indices.length)return;checkpoint();resetGraphExecution(t.id);const a=indices[i].i,b=indices[other].i;[t.edges[a],t.edges[b]]=[t.edges[b],t.edges[a]];changed();renderGraph();editBrainNode(owner,id);}$('dialogBody').querySelectorAll('[data-order-up]').forEach(b=>b.onclick=()=>reorder(b.dataset.orderUp,-1));$('dialogBody').querySelectorAll('[data-order-down]').forEach(b=>b.onclick=()=>reorder(b.dataset.orderDown,1));}
+$('saveBrainNode').onclick=()=>{const live=editableBrainTool(owner,id);if(!live)return;const map={label:'nodeLabel',type:'nodeType',condition:'nodeCondition',stat:'nodeStat',op:'nodeOp',tag:'nodeTag',tagMode:'nodeTagMode',zoneId:'nodeZone',zoneMode:'nodeZoneMode',messageKey:'nodeMessageKey',messageField:'nodeMessageField',messageTargetField:'nodeMessageTargetField',messageText:'nodeMessageText',messageCheck:'nodeMessageCheck',targetCheck:'nodeTargetCheck',action:'nodeAction',targetTool:'nodeTarget',ruleId:'nodeRule',slot:'nodeSlot',originSlot:'nodeOriginSlot',historyKey:'nodeHistoryKey',selectionSource:'nodeSelectionSource',zoneRelation:'nodeZoneRelation',choosePolicy:'nodeChoosePolicy',historyMode:'nodeHistoryMode',sequenceMode:'nodeSequenceMode',routeStyle:'nodeRouteStyle',scoreStat:'nodeScoreStat',direction:'nodeDirection',messageScore:'nodeMessageScore',scoreZone:'nodeScoreZone',scoreZoneMode:'nodeScoreZoneMode',goalMode:'nodeGoalMode'};for(const [key,id]of Object.entries(map))n[key]=$(id).value.trim();for(const [key,id]of Object.entries({x:'nodePosX',y:'nodePosY',threshold:'nodeThreshold',historyLimit:'nodeHistoryLimit',radius:'nodeRadius',minTravel:'nodeMinTravel',avoidRecent:'nodeAvoidRecent',waitMin:'nodeWaitMin',waitMax:'nodeWaitMax',wanderRadius:'nodeWanderRadius',weight:'nodeWeight',messageScale:'nodeMessageScale',zoneMultiplier:'nodeZoneMultiplier',commitTicks:'nodeCommitTicks',interruptMargin:'nodeInterruptMargin',pauseMin:'nodePauseMin',pauseMax:'nodePauseMax'}))n[key]=num(id);for(const [key,id]of Object.entries({messageBoolean:'nodeMessageBoolean',resetOnInterrupt:'nodeResetInterrupted',ruleNoopSuccess:'nodeRuleNoop',requireLiveInput:'nodeRequireLive',historyFallback:'nodeHistoryFallback',diagonal:'nodeDiagonal',commitRunning:'nodeCommitRunning',finishGoal:'nodeFinishGoal',consumeMessage:'nodeConsumeMessage'}))n[key]=$(id).checked;n.selectionZones=[...$('dialogBody').querySelectorAll('[data-selection-zone]:checked')].map(el=>el.dataset.selectionZone);n.patrolZones=[...$('dialogBody').querySelectorAll('[data-patrol-zone]:checked')].map(el=>el.dataset.patrolZone);
+if(!n.label)return error('Give this node a label.');if(n.type==='condition'&&n.condition==='stat'&&!n.stat)return error('Choose the condition stat.');if(n.type==='condition'&&n.condition==='tag'&&!n.tag)return error('Choose a condition tag.');if(n.action==='chooseTarget'&&n.selectionSource==='zones'&&!n.selectionZones.length)return error('Choose candidate zones.');if(((n.type==='condition'&&n.condition==='message')||n.action==='directive'||n.action==='chooseTarget'&&n.selectionSource==='message')&&!n.messageKey)return error('Name the message.');if(n.action==='rule'&&!n.ruleId)return error('Choose a behavior-only rule.');const candidate=structuredClone(world),ct=candidate.tools.find(t=>t.id===owner);ct.brain[ct.brain.findIndex(v=>v.id===id)]=n;if(['action','condition'].includes(n.type))ct.edges=ct.edges.filter(([a])=>a!==id);if(!validWorld(candidate))return error('Check memory names, selected references and numeric ranges. Memory names start with a letter and use letters, numbers, underscores or hyphens; wait maximum must be at least minimum.');checkpoint();live.brain=ct.brain;live.edges=ct.edges;resetGraphExecution(owner);changed();renderGraph();renderInspector();releaseNodeEditor(true);$('dialog').close();};
+if(id!=='root')$('deleteBrainNode').onclick=()=>{
+  const live=editableBrainTool(owner,id);
+  if(!live)return;
+  const blockedParent=live.edges.find(([parent,child])=>child===id&&collaboration?.nodeLock?.(owner,parent));
+  if(blockedParent)return error('A collaborator is editing a parent of this node. Try again once they finish.');
+  checkpoint();
+  resetGraphExecution(owner);
+  live.brain=live.brain.filter(node=>node.id!==id);
+  live.edges=live.edges.filter(([from,to])=>from!==id&&to!==id);
+  changed();
+  renderGraph();
+  releaseNodeEditor(true);
+  $('dialog').close();
+};
+function reorder(child,direction){
+  const live=editableBrainTool(owner,id);
+  if(!live)return;
+  const indices=live.edges.map((edge,i)=>({edge,i})).filter(x=>x.edge[0]===id);
+  const i=indices.findIndex(x=>x.edge[1]===child),other=i+direction;
+  if(i<0||other<0||other>=indices.length)return;
+  checkpoint();
+  resetGraphExecution(owner);
+  const a=indices[i].i,b=indices[other].i;
+  [live.edges[a],live.edges[b]]=[live.edges[b],live.edges[a]];
+  if(nodeEditor)nodeEditor.edited=true;
+  changed();
+  renderGraph();
+  renderBrainNodeEditor(owner,id);
+}$('dialogBody').querySelectorAll('[data-order-up]').forEach(b=>b.onclick=()=>reorder(b.dataset.orderUp,-1));$('dialogBody').querySelectorAll('[data-order-down]').forEach(b=>b.onclick=()=>reorder(b.dataset.orderDown,1));}
 function renderHistoryView(){const h=world.historySettings;for(const [id,value]of [['historySeed',h.seed],['historyYears',h.years],['historyCount',h.count],['historyNames',h.names]])if(document.activeElement!==$(id))$(id).value=value;$('historyFactions').innerHTML=world.factions.map(f=>`<div class="history-faction"><strong>${esc(f.name)}</strong><p>${esc(f.leader)}<br>${f.population} inhabitants<br>${esc(f.faith)} · ${f.war===null?'At peace':'In conflict'}</p></div>`).join('');$('historyEntries').innerHTML=world.history.length?world.history.slice(0,300).map(e=>`<div class="history-entry"><time>Year ${e.year}</time><div><small>${esc(e.type)}</small><p>${esc(e.text)}</p></div></div>`).join(''):empty('Empty');}
 $('newTag').onclick=()=>editTag();$('generateHistory').onclick=()=>{const settings={seed:$('historySeed').value.trim()||'world-1',years:Math.max(1,Math.min(500,Math.round(num('historyYears',100)))),count:Math.max(1,Math.min(10,Math.round(num('historyCount',3)))),names:$('historyNames').value.slice(0,1000)};setRunning(false);checkpoint();const result=generateHistory(settings.seed,settings.years,settings.count,settings.names.split(String.fromCharCode(10)).map(n=>n.trim().slice(0,60)).filter(Boolean));world.historySettings=settings;world.history=result.history;world.factions=result.factions;world.year=settings.years;baseline=null;changed();renderHistoryView();toast('History generated. Board and object type definitions preserved.');};
-window.addEventListener('keydown',e=>{if(e.key==='Escape'&&treeVisible()){connecting=null;renderGraph();}});
+window.addEventListener('keydown',e=>{if(e.key==='Escape'&&treeVisible()){endGraphDrag(null,true);connecting=null;renderGraph();}});
 
 $('help').onclick=()=>modal('Your object types, stats, tags, and behavior trees', '<p><b>Object types:</b> Create your own object types, enable collision or movement, and use a basic color or uploaded PNG/JPEG. No preset artwork or survival stats.</p><p><b>Stats are opt-in:</b> A library definition changes nothing by itself. Open an object type and select only the stats it should own. This updates that object type’s existing instances without changing other object types. Effects name exactly one stat and target. A missing target stat is skipped, never created.</p><p><b>Defined tags:</b> Each tag has a name and written purpose. Assign tags selectively to object types or individual instances. Choose them in Self/Other rule filters or tree conditions; add/remove them with rule effects. Tag definitions show the rules and tree nodes that reference them. Descriptions document meaning; explicit rules implement it.</p><p><b>Behavior trees:</b> Choose an object type in Behavior tree / AI. Add selector, sequence, utility, condition, or action nodes. Connect outputs to inputs, drag to arrange, click wires to disconnect, and edit child order. Enable the graph to run it. Disable it to use the existing standalone utility decisions. Utility selectors score their children from attached stats or constant weights. The graph shows success, failure, and running results.</p><p><b>Custom actions:</b> Define a rule with the behavior-only trigger, then call it from an action node. Tick, contact, and manual interaction rules remain available alongside the graph.</p><p><b>World history generator:</b> Seeded generation records founders, succession, conflicts, peace, and changing beliefs. Set your own faction names. Generation does not replace the board or its definitions. Runtime time advances one year per 240 ticks. History is a small separate simulation.</p><p><b>Board and saves:</b> Draw, select, erase, pan, zoom, undo/redo, manually interact, and inspect events. Save/load and JSON import/export include artwork, selected stats, tag purposes, graphs, utility decisions, and history. Older v0.2 projects are upgraded on load while preserving their existing values and assignments.</p>');
 
@@ -269,10 +578,10 @@ document.addEventListener?.('pointermove',event=>{if(!analytics?.hasConsent())re
 document.addEventListener?.('scroll',event=>{if(!analytics?.hasConsent())return;const timestamp=Date.now();if(timestamp-lastScrollAnalytics<250)return;lastScrollAnalytics=timestamp;const target=event.target===document?document.documentElement:event.target,{region,surface,panel}=analyticsRegion(target),height=Math.max(1,target.scrollHeight-target.clientHeight),depth=Math.max(0,Math.min(1,(target.scrollTop??globalThis.scrollY??0)/height));analytics.sampleHeatmap('scroll',{surface,panel,scrollDepth:depth,width:region?.clientWidth??globalThis.innerWidth??1,height:region?.clientHeight??globalThis.innerHeight??1});},true);
 document.addEventListener?.('change',event=>{const control=event.target?.id;if(!control||!analytics?.hasConsent()||!analytics.allowControl(control))return;const type=event.target.type==='checkbox'?'toggle':event.target.tagName==='SELECT'?'select':event.target.type==='number'?'number':event.target.type==='color'?'color':event.target.type==='file'?'file':'text';analytics.record('control_changed',{panel:analyticsRegion(event.target).panel,controlId:control,context:{settingType:type}});},true);
 
-function setSyncState(state,role='local'){const el=$('syncState');el.dataset.state=state==='local'?'local':state;el.textContent=state==='local'?'Local':state==='syncing'?'Syncing…':state==='offline'?'Offline':state==='conflict'?'Conflict':role==='owner'?'Owner · synced':role==='editor'?'Editor · synced':'View only';const viewer=collaboration?.active()&&!collaboration.canEdit();$('projectName').readOnly=viewer;$('save').disabled=viewer;$('play').disabled=viewer;$('step').disabled=viewer;$('reset').disabled=viewer;const shared=collaboration?.active();$('undo').disabled=shared;$('redo').disabled=shared;}
+function setSyncState(state,role='local'){const el=$('syncState');el.dataset.state=state==='local'?'local':state;el.textContent=state==='local'?'Local':state==='syncing'?'Syncing…':state==='offline'?'Offline':state==='conflict'?'Conflict':role==='owner'?'Owner · synced':role==='editor'?'Editor · synced':'View only';const viewer=collaboration?.active()&&!collaboration.canEdit();$('projectName').readOnly=viewer;$('save').disabled=viewer;$('play').disabled=viewer;$('step').disabled=viewer;$('reset').disabled=viewer;const shared=collaboration?.active();$('undo').disabled=shared;$('redo').disabled=shared;refreshNodeLocks();}
 function renderPresence(entries=[]){$('presence').innerHTML=entries.slice(0,5).map(person=>`<span class="presence-avatar" style="background:${esc(person.color)}" title="${esc(person.displayName)} · ${esc(person.role)}">${esc(person.initials)}</span>`).join('')+(entries.length>5?`<span class="presence-more">+${entries.length-5}</span>`:'');$('remotePointers').innerHTML=entries.filter(person=>!person.self&&person.view==='board'&&Number.isFinite(person.pointerX)&&Number.isFinite(person.pointerY)).map(person=>`<span class="remote-pointer" style="left:${100*person.pointerX}%;top:${100*person.pointerY}%;color:${esc(person.color)}"><span>${esc(person.displayName)}</span></span>`).join('');}
 function applyRuntimeFrame(data){data=normalizeWorld(data);if(!validWorld(data))return;applyingRemote=true;world=data;applyingRemote=false;revision++;runtimeRevision++;renderRuntime();}
-function initializeCollaboration(){if(!globalThis.PrototeerCollaboration)return;collaboration=globalThis.PrototeerCollaboration.create({preview:previewOf,hooks:{onBootstrap:(data,meta)=>applyRemoteProject(data,meta.preserveUi),onRemoteOperation:operation=>applyRemoteOperation(operation),onRemoteOperations:operations=>applyRemoteOperations(operations),onPresence:renderPresence,onStatus:status=>{setSyncState(status.state,status.role);if(status.active&&status.state==='synced')$('saveState').textContent='Synced';},onConflict:()=>toast('A collaborator changed the same item. The latest shared version was loaded.'),onError:()=>toast('Shared edits are waiting for the connection.'),onSimulation:state=>setRunning(state.status==='running',true,state.controller),onRuntimeFrame:applyRuntimeFrame}});setSyncState('local');setupAnalytics();if(startsInLobby)return;void collaboration.joinFromLocation().then(result=>{if(result?.desktopRequired)return;}).catch(()=>{setSyncState('offline');toast(collaboration.available()?'This shared project could not be opened.':'Online collaboration needs a deployed Convex backend.');});}
+function initializeCollaboration(){if(!globalThis.PrototeerCollaboration)return;collaboration=globalThis.PrototeerCollaboration.create({preview:previewOf,hooks:{onBootstrap:(data,meta)=>applyRemoteProject(data,meta.preserveUi),onRemoteOperation:operation=>applyRemoteOperation(operation),onRemoteOperations:operations=>applyRemoteOperations(operations),onPresence:renderPresence,onNodeLocks:refreshNodeLocks,onNodeLockLost:nodeLockLost,onStatus:status=>{setSyncState(status.state,status.role);if(status.active&&status.state==='synced')$('saveState').textContent='Synced';},onConflict:()=>toast('A collaborator changed the same item. The latest shared version was loaded.'),onError:()=>toast('Shared edits are waiting for the connection.'),onSimulation:state=>setRunning(state.status==='running',true,state.controller),onRuntimeFrame:applyRuntimeFrame}});setSyncState('local');setupAnalytics();if(startsInLobby)return;void collaboration.joinFromLocation().then(result=>{if(result?.desktopRequired)return;}).catch(()=>{setSyncState('offline');toast(collaboration.available()?'This shared project could not be opened.':'Online collaboration needs a deployed Convex backend.');});}
 
 async function copyText(value){
   try{await navigator.clipboard.writeText(value);toast('Link copied.');}

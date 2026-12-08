@@ -89,6 +89,7 @@ export default defineSchema({
     resourceKey: v.string(),
     expectedVersion: v.number(),
     resultingVersion: v.number(),
+    affectedVersions: v.optional(v.record(v.string(), v.number())),
     payload: v.any(),
     createdAt: v.number(),
   })
@@ -103,6 +104,20 @@ export default defineSchema({
     updatedAt: v.number(),
     updatedBy: v.string(),
   }).index("by_project_resource", ["projectId", "resourceKey"]),
+
+  nodeLocks: defineTable({
+    projectId: v.id("projects"),
+    toolId: v.string(),
+    nodeId: v.string(),
+    clientId: v.string(),
+    leaseId: v.string(),
+    displayName: v.string(),
+    expiresAt: v.number(),
+  })
+    .index("by_project_node", ["projectId", "toolId", "nodeId"])
+    .index("by_project_tool_expiry", ["projectId", "toolId", "expiresAt"])
+    .index("by_project_expiry", ["projectId", "expiresAt"])
+    .index("by_expiry", ["expiresAt"]),
 
   presence: defineTable({
     projectId: v.id("projects"),

@@ -1,13 +1,37 @@
-import {mkdir,readFile,writeFile,copyFile} from 'node:fs/promises';import {buildPortable,productionConvexUrl} from './build-portable.mjs';
-import {zip} from './zip.mjs';
-import {unitySourceEntries} from './unity-package.mjs';
-const root=new URL('.',import.meta.url);const files=['package.json','pnpm-lock.yaml','pnpm-workspace.yaml','README.md','HANDOFF.md','AGENTS.md','browser-store.js','build-portable.mjs','zip.mjs','unity-package.mjs','package-portable.mjs','unity/README.md','generate-analytics-admin-key.mjs','server.mjs','tests.mjs','message-tests.mjs','MESSAGE-CONTRACT.md','portable-tests.mjs','collaboration-tests.mjs','analytics-tests.mjs','analytics-admin-tests.mjs','backend-contract-tests.mjs','editor-smoke.mjs','editor-rebuild.mjs','public/index.html','public/style.css','public/app.js','public/engine.js','public/unity-export.js','public/project-operations.js','public/analytics.js','public/collaboration.js','public/board-preview.js','public/project-home.js','public/analytics-admin.html','public/analytics-admin.css','public/analytics-admin.js','convex/schema.ts','convex/projects.ts','convex/workspaces.ts','convex/collaboration.ts','convex/simulation.ts','convex/assets.ts','convex/analytics.ts','convex/crons.ts','convex/lib/access.ts','convex/lib/boards.ts','convex/lib/snapshots.ts'];
-const usage='PROTOTEER\n\nExtract this entire ZIP, then double-click index.html. No installation, account, server or internet connection is required for the editor and simulation.\n\nCreate from the Projects lobby and open any board from its project page. Save project stores the open board in this browser when browser storage is available. Export creates a portable JSON file, including artwork. Projects > Import JSON reopens it. Some browsers restrict storage for local files or in private mode, so keep JSON exports of important work. Moving the folder or using another browser may use different storage.\n\nThe source folder contains the editable HTML/CSS/JavaScript and optional Node backend. Run npm run dev inside source if you want disk-based project saves at http://localhost:3000. Node.js must already be installed for that optional mode.\n\nPreviously saved projects from the old hosted site must be exported there and imported here. Browser saves and the optional backend are separate.\n';
-const {document,installer}=await buildPortable({convexUrl:process.env.PROTOTEER_CONVEX_URL??productionConvexUrl});const entries=[['index.html',document],['OPEN-ME.txt',usage],['Prototeer.Unity.zip',installer]];for(const file of files){let content=await readFile(new URL(file,root));if(file==='package.json'){const pkg=JSON.parse(content);delete pkg.scripts['build:sites'];content=Buffer.from(JSON.stringify(pkg,null,2)+'\n');}entries.push(['source/'+file,content]);}
-for(const [file,content] of await unitySourceEntries())entries.push(['source/'+file,content]);
-await mkdir(new URL('outputs/github-upload/',root),{recursive:true});
-for(const [name,body]of entries){const dest=new URL('outputs/Prototeer/'+name,root);await mkdir(new URL('.',dest),{recursive:true});await writeFile(dest,body);}
-const archive=zip(entries);await writeFile(new URL('outputs/Prototeer.zip',root),archive);await writeFile(new URL('docs/dev/Prototeer.zip',root),archive);
-// A clean repository payload: no old hosting identity, saved user data or credentials.
-for(const file of ['docs/dev/index.html','docs/dev/analytics-admin.html','docs/dev/.nojekyll','docs/dev/Prototeer.zip','docs/dev/Prototeer.Unity.zip']){const dest=new URL('outputs/github-upload/'+file,root);await mkdir(new URL('.',dest),{recursive:true});await copyFile(new URL(file,root),dest);}
-console.log('Created outputs/Prototeer.zip, extracted outputs/Prototeer/, and GitHub-ready outputs/github-upload/.');
+import { mkdir, writeFile, copyFile } from 'node:fs/promises';
+import { buildPortable, productionConvexUrl } from './build-portable.mjs';
+import { zip } from './zip.mjs';
+
+const root = new URL('.', import.meta.url);
+const usage = `PROTOTEER
+
+Extract the ZIP and double-click index.html to open the editor in a browser.
+The local editor and simulation require no server or internet connection.
+
+Save project stores the open board in this browser. Export creates a JSON
+backup including artwork. Use Projects > Import JSON to reopen that backup.
+Keep JSON copies when moving projects between computers.
+`;
+const { document, installer } = await buildPortable({
+  convexUrl: process.env.PROTOTEER_CONVEX_URL ?? productionConvexUrl,
+});
+const entries = [
+  ['index.html', document],
+  ['OPEN-ME.txt', usage],
+  ['Prototeer.Unity.zip', installer],
+];
+
+await mkdir(new URL('outputs/Prototeer-portable/', root), { recursive: true });
+for (const [name, body] of entries) {
+  await writeFile(new URL('outputs/Prototeer-portable/' + name, root), body);
+}
+
+const archive = zip(entries);
+await writeFile(new URL('outputs/Prototeer.zip', root), archive);
+await writeFile(new URL('docs/dev/Prototeer.zip', root), archive);
+
+await mkdir(new URL('outputs/github-upload/docs/dev/', root), { recursive: true });
+for (const file of ['index.html', 'analytics-admin.html', '.nojekyll', 'Prototeer.zip', 'Prototeer.Unity.zip']) {
+  await copyFile(new URL('docs/dev/' + file, root), new URL('outputs/github-upload/docs/dev/' + file, root));
+}
+console.log('Created the portable ZIP, outputs/Prototeer-portable/, and outputs/github-upload/.');

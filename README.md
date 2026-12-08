@@ -32,7 +32,7 @@ The portable build keeps the full editor and simulation. With no Convex deployme
 
 The development source includes an optional Convex backend for desktop collaboration. Testers do not create accounts. **Invite** on a project page copies the project's boards to the connected deployment and creates a link to the board list. Links default to **Can view**. The owner can explicitly choose **Can edit**, revoke links and download the owner recovery key. Each link applies to current and newly added boards in that project. Existing single-board links keep working. Access secrets stay in the URL fragment and only their SHA-256 digests are stored by Convex.
 
-Shared projects synchronize incremental board, definition, zone and graph edits; presence and remote board pointers are awareness only, so another person cannot move your camera, selection or open panels. Resource versions reject same-item stale edits instead of silently overwriting them. Full project checkpoints provide revisions. Uploaded artwork is preserved in snapshots and mirrored through Convex File Storage for live artwork changes.
+Shared projects synchronize incremental board, definition, zone and graph edits. Opening or dragging a behavior node reserves it until the editor saves, cancels, or disconnects long enough for the reservation to expire. Other editors can keep working on different nodes. Camera, selection, and open panels stay local. Full project checkpoints provide revisions. Uploaded artwork is preserved in snapshots and mirrored through Convex File Storage for live artwork changes.
 
 One leased browser controls a shared simulation timeline. Other browsers receive its frames; the editable project remains separate and becomes the starting point of the next run. Shared editing is intentionally desktop-only in this version.
 
@@ -51,7 +51,7 @@ Without the developer deployment step, the same editor build continues to work l
 
 ## Website versions
 
-Development: https://vuhanam8-ctrl.github.io/Prototeer/dev/
+The development build is in [docs/dev/](docs/dev/).
 
 
 The root source files build the development app under docs/dev/. Preserve docs/index.html and docs/Prototeer.zip as the frozen submitted version. GitHub Pages serves main /docs. npm run package creates the development archive and an upload folder containing only docs/dev/.
@@ -62,7 +62,7 @@ The example has no room zones, east/west state tags or fixed room route. General
 
 Previous versions remain available through Git history. This repository uses GitHub Pages; development builds target docs/dev/.
 
-For development publication, upload only the generated outputs/github-upload/docs/dev folder into the repository docs folder. Do not replace docs/index.html, docs/Prototeer.zip, or other submitted files. The source is included in the development ZIP.
+For development publication, upload only the generated outputs/github-upload/docs/dev folder into the repository docs folder. Do not replace docs/index.html, docs/Prototeer.zip, or other submitted files. The development ZIP contains the runnable offline editor and Unity installer.
 
 ## Optional movement limits
 

@@ -18,7 +18,7 @@ The pursuer chooses destinations in Outer surroundings (radius 5–10) without m
 
 Allowed movement zones are optional, selected per tool/creature, and support multiple zones by union. Empty means unrestricted by zones. Paths, destination choices, wandering and automatic spawn respect selected boundaries. Disabled or unavailable selected geometry stops movement rather than silently removing restrictions.
 
-The complete example is rebuilt from a fresh board created through New Project using actual editor controls in tests. The standalone ZIP includes editable source/ files as well as the runnable HTML. Browser-stored boards must be exported as JSON separately.
+The complete example is rebuilt from a fresh board created through New Project using actual editor controls in tests. The standalone ZIP includes runnable HTML and the Unity installer. Browser-stored boards must be exported as JSON separately.
 
 ## Online development implementation
 

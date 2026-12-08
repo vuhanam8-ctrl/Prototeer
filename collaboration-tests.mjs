@@ -89,6 +89,91 @@ test("zone metadata updates preserve cells received from another editor", () => 
   assert.deepEqual(Array.from(applied.zones[0].cells), [5, 8]);
 });
 
+function graphProject() {
+  return project({
+    tools: [{
+      id: "tool-a",
+      name: "Creature",
+      brain: [
+        { id: "root", type: "sequence", label: "Root" },
+        { id: "step-a", type: "selector", label: "Explore" },
+        { id: "step-b", type: "action", label: "Wait" },
+      ],
+      edges: [["root", "step-a"], ["step-a", "step-b"]],
+    }],
+  });
+}
+
+test("independent node edits and unrelated tool metadata replay without overwriting each other", () => {
+  const base = graphProject();
+  const first = structuredClone(base);
+  const second = structuredClone(base);
+  const renamed = structuredClone(base);
+  first.tools[0].brain[1].label = "Search";
+  second.tools[0].brain[2].x = 320;
+  renamed.tools[0].name = "Scout";
+  const versions = { "tools:tool-a": 8, "brainGeneration:tool-a": 2, "brain:tool-a:step-a": 3 };
+  const [firstEdit] = ops.diffWorld(base, first, versions);
+  const [secondEdit] = ops.diffWorld(base, second, versions);
+  const [rename] = ops.diffWorld(base, renamed, versions);
+  assert.equal(firstEdit.kind, "setBehaviorNode");
+  assert.equal(firstEdit.expectedGraphVersion, 2);
+  assert.equal(firstEdit.expectedVersion, 3);
+  assert.equal(secondEdit.expectedVersion, 0);
+  assert.notEqual(firstEdit.resourceKey, secondEdit.resourceKey);
+  assert.equal(rename.payload.preserveBehavior, true);
+  assert.equal(Object.hasOwn(rename.payload.value, "brain"), false);
+  const merged = ops.applyOperations(base, [firstEdit, secondEdit, rename]);
+  assert.equal(merged.tools[0].brain[1].label, "Search");
+  assert.equal(merged.tools[0].brain[2].x, 320);
+  assert.equal(merged.tools[0].name, "Scout");
+  assert.equal(ops.stableStringify(merged.tools[0].edges), ops.stableStringify(base.tools[0].edges));
+  const nextVersions = ops.advanceVersions(versions, [
+    { ...firstEdit, resultingVersion: 4, affectedVersions: { "tools:tool-a": 9 } },
+    { ...secondEdit, resultingVersion: 1, affectedVersions: { "tools:tool-a": 10 } },
+  ]);
+  assert.equal(nextVersions.get("tools:tool-a"), 10);
+});
+
+test("child order is independent, and replay preserves a valid graph after concurrent deletion", () => {
+  const base = graphProject();
+  const reconnected = structuredClone(base);
+  const removed = structuredClone(base);
+  reconnected.tools[0].edges.push(["root", "step-b"]);
+  removed.tools[0].brain.pop();
+  removed.tools[0].edges.pop();
+  const [connect] = ops.diffWorld(base, reconnected);
+  const deletes = ops.diffWorld(base, removed);
+  assert.equal(connect.kind, "setBehaviorChildren");
+  assert.equal(connect.resourceKey, "brainChildren:tool-a:root");
+  assert.deepEqual(Array.from(connect.payload.children), ["step-a", "step-b"]);
+  assert.equal(deletes.length, 1);
+  assert.equal(deletes[0].kind, "deleteBehaviorNode");
+  for (const changes of [[connect, ...deletes], [...deletes, connect]]) {
+    assert.equal(ops.stableStringify(ops.applyOperations(base, changes)), ops.stableStringify(removed));
+  }
+  const cycle = { ...connect, payload: { toolId: "tool-a", nodeId: "step-a", children: ["root", "step-a", "step-b"] } };
+  assert.equal(ops.stableStringify(ops.applyOperation(base, cycle)), ops.stableStringify(base));
+});
+
+test("whole-tree replacement remains atomic and ordinary node type changes prune invalid child links", () => {
+  const base = graphProject();
+  const replaced = structuredClone(base);
+  replaced.tools[0].brain.splice(1);
+  replaced.tools[0].edges = [];
+  const replace = ops.diffWorld(base, replaced);
+  assert.equal(replace.length, 1);
+  assert.equal(replace[0].kind, "setRecord");
+  assert.equal(ops.stableStringify(ops.applyOperations(base, replace)), ops.stableStringify(replaced));
+  const leaf = structuredClone(base);
+  leaf.tools[0].brain[1].type = "action";
+  leaf.tools[0].edges.pop();
+  const changeLeaf = ops.diffWorld(base, leaf);
+  assert.equal(changeLeaf.length, 1);
+  assert.equal(changeLeaf[0].kind, "setBehaviorNode");
+  assert.equal(ops.stableStringify(ops.applyOperations(base, changeLeaf)), ops.stableStringify(leaf));
+});
+
 test("large zone strokes are split into backend-sized operations", () => {
   const cells = Array.from({ length: 1201 }, (_, index) => index);
   const before = project({ zones: [{ id: "zone-a", name: "Area", cells: [] }] });

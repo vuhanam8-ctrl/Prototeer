@@ -4,6 +4,7 @@ import { v, ConvexError } from "convex/values";
 import { digestToken, requireAccess, requireEditor, requireOwner, requireUnusedTokenDigest, safeSessionId } from "./lib/access";
 import { boardSnapshotFields, insertBoard } from "./lib/boards";
 import { deleteSnapshot, insertSnapshot } from "./lib/snapshots";
+import { requireUnlockedBoard } from "./nodeLocks";
 
 const OPEN_OPERATION_LIMIT = 2;
 const CHECKPOINT_PRUNE_LIMIT = 16;
@@ -85,6 +86,7 @@ export const open = query({
         resourceKey: operation.resourceKey,
         expectedVersion: operation.expectedVersion,
         resultingVersion: operation.resultingVersion,
+        affectedVersions: operation.affectedVersions,
         payload: operation.payload,
         createdAt: operation.createdAt,
       })),
@@ -114,6 +116,7 @@ export const checkpoint = mutation({
     if (project.currentRevision !== args.expectedRevision) {
       return { status: "conflict" as const, revision: project.currentRevision };
     }
+    await requireUnlockedBoard(ctx, project._id);
     const snapshotId = await insertSnapshot(ctx, {
       projectId: project._id,
       revision: project.currentRevision,
@@ -171,6 +174,7 @@ export const restoreRevision = mutation({
     const { project, capability } = await requireAccess(ctx, args.publicId, args.token);
     requireOwner(capability.role);
     if (project.simulationStatus !== "paused") throw new ConvexError({ code: "pause_before_editing" });
+    await requireUnlockedBoard(ctx, project._id);
     const revision = await ctx.db.get(args.revisionId);
     if (!revision || revision.projectId !== project._id || revision.kind !== "project") {
       throw new ConvexError({ code: "revision_not_found" });

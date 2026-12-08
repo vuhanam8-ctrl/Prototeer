@@ -3,6 +3,7 @@ import { mutation, query } from "./_generated/server";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 import { recordOperation } from "./collaboration";
+import { requireUnlockedBoard } from "./nodeLocks";
 import {
   digestToken,
   findWorkspaceCapability,
@@ -146,6 +147,7 @@ export const updateDraftBoard = mutation({
     if (board.currentRevision !== 0 || board.simulationGeneration !== 0 || !previousSnapshotId) {
       throw new ConvexError({ code: "draft_board_changed" });
     }
+    await requireUnlockedBoard(ctx, board._id);
     const currentSnapshotId = await insertSnapshot(ctx, {
       projectId: board._id,
       revision: 0,

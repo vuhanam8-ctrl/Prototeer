@@ -412,3 +412,19 @@ body{font-size:16px;line-height:1.55}button,input,select,textarea{font-size:15px
     flex-basis: 100%;
   }
 }
+
+.brain-node.node-locked {
+  border-color: #b5c1cf;
+  cursor: default;
+}
+
+.brain-node .node-edit-lock {
+  min-height: unset;
+  max-height: unset;
+  color: #e2e7ed;
+  overflow-wrap: anywhere;
+}
+
+.brain-node .node-edit-lock[hidden] {
+  display: none;
+}

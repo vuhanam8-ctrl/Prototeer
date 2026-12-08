@@ -9,6 +9,8 @@ const collaboration = read("./convex/collaboration.ts");
 const simulation = read("./convex/simulation.ts");
 const assets = read("./convex/assets.ts");
 const analytics = read("./convex/analytics.ts");
+const nodeLocks = read("./convex/nodeLocks.ts");
+const crons = read("./convex/crons.ts");
 let passed = 0;
 
 function test(name, run) {
@@ -50,6 +52,27 @@ test("snapshots and operation replay stay bounded", () => {
   assert.match(collaboration, /OPERATION_PAGE_SIZE = 10/);
   assert.match(projects, /pruneCheckpointedOperations/);
   assert.match(schema, /revisionChunks:/);
+});
+
+test("node locks require edit capability, use tab leases and protect both node and snapshot writes", () => {
+  assert.match(schema, /by_project_node", \["projectId", "toolId", "nodeId"\]/);
+  assert.match(schema, /by_project_tool_expiry", \["projectId", "toolId", "expiresAt"\]/);
+  const list = nodeLocks.split("export const list")[1].split("export const ")[0];
+  assert.match(list, /requireAccess\(/);
+  assert.doesNotMatch(list, /leaseId/);
+  for (const name of ["acquire", "renew", "release"]) {
+    const handler = nodeLocks.split(`export const ${name}`)[1].split("export const ")[0];
+    assert.match(handler, /requireAccess\(/);
+    assert.match(handler, /requireEditor\(capability\.role\)/);
+  }
+  assert.match(nodeLocks, /lock\.clientId === candidate\.clientId && lock\.leaseId === candidate\.leaseId/);
+  assert.match(crons, /internal\.nodeLocks\.cleanupExpired/);
+  assert.match(collaboration, /await requireNodeWritable\(/);
+  assert.match(collaboration, /await requireUnlockedTool\(/);
+  assert.match(collaboration, /expectedGraphVersion \?\? 0/);
+  assert.match(projects, /export const checkpoint[\s\S]*?await requireUnlockedBoard\(/);
+  assert.match(projects, /export const restoreRevision[\s\S]*?await requireUnlockedBoard\(/);
+  assert.match(simulation, /export const start[\s\S]*?await requireUnlockedBoard\(/);
 });
 
 test("artwork uses authorized Convex storage grants", () => {

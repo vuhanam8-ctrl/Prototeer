@@ -3,6 +3,7 @@ import { internal } from "./_generated/api";
 import { v, ConvexError } from "convex/values";
 import { requireAccess, requireEditor, safeSessionId } from "./lib/access";
 import { insertSnapshot } from "./lib/snapshots";
+import { requireUnlockedBoard } from "./nodeLocks";
 
 const LEASE_MS = 20_000;
 
@@ -31,6 +32,7 @@ export const start = mutation({
     if (project.currentRevision !== args.expectedProjectRevision) {
       return { status: "conflict" as const, revision: project.currentRevision };
     }
+    await requireUnlockedBoard(ctx, project._id);
     const now = Date.now();
     if (
       project.simulationStatus === "running" &&
